@@ -1,0 +1,52 @@
+/**
+ * Default single-machine node provider: detects the current OS (Mac / Win / Linux)
+ * and registers the hub host itself as a local node so single-machine CLI works out of the box.
+ *
+ * @module @deepseek-ai/dsh-edge-hub
+ */
+
+import { hostname } from 'node:os'
+import type { EdgeHubService } from './service.ts'
+import { edgeNodeId, type EdgeCapability, type EdgeChannelState, type EdgePlatform } from './types.ts'
+
+/** Options for registering the local machine as a node on {@link EdgeHubService}. */
+export interface LocalNodeOptions {
+  /** Override the local node display name (defaults to OS hostname). */
+  readonly name?: string
+  /** Override advertised capabilities (defaults to local execution and direct network). */
+  readonly capabilities?: readonly EdgeCapability[]
+  /** Optional local channels already configured on this machine. */
+  readonly channels?: readonly EdgeChannelState[]
+}
+
+/**
+ * Map Node's `process.platform` string onto the hub's supported desktop/server platforms.
+ * @param platform - Node `process.platform` value.
+ * @returns `'mac'`, `'win'`, or `'linux'`.
+ */
+export function detectEdgePlatform(platform: NodeJS.Platform = process.platform): EdgePlatform {
+  if (platform === 'darwin') return 'mac'
+  if (platform === 'win32') return 'win'
+  return 'linux'
+}
+
+/**
+ * Register the current machine as the default local node in {@link EdgeHubService}.
+ * @param hub - target hub service.
+ * @param options - optional display name, capabilities, and local channels.
+ * @returns disposer that unregisters the local node.
+ */
+export function registerLocalNode(hub: EdgeHubService, options: LocalNodeOptions = {}): () => void {
+  const platform = detectEdgePlatform()
+  const host = options.name?.trim() || hostname() || `local-${platform}`
+  return hub.registerNode({
+    id: edgeNodeId('local'),
+    name: host,
+    platform,
+    isLocal: true,
+    capabilities: options.capabilities ?? ['exec.local', 'exec.shell', 'net.direct'],
+    channels: options.channels ?? [],
+    metrics: { rttMs: 0, load: 0 },
+    lastHeartbeatAt: Date.now(),
+  })
+}
