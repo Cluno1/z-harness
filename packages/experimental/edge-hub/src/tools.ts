@@ -1,12 +1,13 @@
 /**
- * Model-facing tools exposing {@link EdgeHubService} node discovery and greedy routing.
+ * Model-facing tools exposing {@link EdgeHubService} node discovery, egress discovery/probing/fetching,
+ * and greedy network/message routing to the LLM brain layer.
  *
  * @module @deepseek-ai/dsh-edge-hub
  */
 
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { EdgeHubService } from './service.ts'
-import type { EdgeChannelKind, EdgePlatform } from './types.ts'
+import { edgeEgressId, type EdgeChannelKind, type EdgePlatform } from './types.ts'
 
 /**
  * Create the `edge_list_nodes` read-only discovery tool.
@@ -62,7 +63,217 @@ export function createListNodesTool(hub: EdgeHubService): ToolDefinition {
 }
 
 /**
- * Create the `edge_select_network_route` greedy network egress tool.
+ * Create the `edge_list_egresses` tool so the brain can inspect all auto-discovered local/remote egresses
+ * (direct, env proxy, system proxy, local proxy ports, TUN) and the user's current egress policy.
+ * @param hub - hub service owning egress discovery and policy.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createListEgressesTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_list_egresses',
+    description: 'List all auto-discovered network egresses (direct, proxies, TUN) and whether the user pinned an egress or delegated choice to the brain (auto).',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      refresh: {
+        type: 'boolean',
+        description: 'When true, re-scan local interfaces and proxy ports before returning.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          policyMode: { type: 'string', required: true },
+          pinnedEgressId: { type: 'string' },
+          nextTurnOverride: { type: 'string' },
+          egresses: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                name: { type: 'string', required: true },
+                kind: { type: 'string', required: true },
+                source: { type: 'string', required: true },
+                proxyUrl: { type: 'string' },
+                lastRttMs: { type: 'number' },
+                reachable: { type: 'boolean' },
+                note: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, out) => {
+        const header = out.nextTurnOverride !== undefined
+          ? `Egress policy: one-shot user override -> ${out.nextTurnOverride}`
+          : out.policyMode === 'pinned'
+            ? `Egress policy: user pinned -> ${out.pinnedEgressId}`
+            : 'Egress policy: auto (brain decides)'
+        const lines = out.egresses.map((e) => {
+          const rtt = e.lastRttMs === undefined ? '' : `, rtt=${e.lastRttMs}ms`
+          const reach = e.reachable === undefined ? '' : `, reachable=${e.reachable}`
+          const note = e.note === undefined ? '' : ` — ${e.note}`
+          return `- ${e.id} [${e.kind}/${e.source}]: ${e.name}${rtt}${reach}${note}`
+        })
+        return [{ type: 'text', text: [header, ...lines].join('\n') }]
+      },
+    },
+    execute: async (args) => {
+      const egresses = args.refresh ? await hub.refreshLocalEgresses() : hub.listEgresses()
+      const policy = hub.getEgressPolicy()
+      const nextTurnOverride = hub.getNextTurnEgressOverride()
+      return {
+        policyMode: policy.mode,
+        ...(policy.mode === 'pinned' ? { pinnedEgressId: policy.egressId } : {}),
+        ...(nextTurnOverride === undefined ? {} : { nextTurnOverride }),
+        egresses: egresses.map(e => ({
+          id: e.id,
+          name: e.name,
+          kind: e.kind,
+          source: e.source,
+          ...(e.proxyUrl === undefined ? {} : { proxyUrl: e.proxyUrl }),
+          ...(e.lastRttMs === undefined ? {} : { lastRttMs: e.lastRttMs }),
+          ...(e.reachable === undefined ? {} : { reachable: e.reachable }),
+          ...(e.note === undefined ? {} : { note: e.note }),
+        })),
+      }
+    },
+  })
+}
+
+/**
+ * Create the `edge_probe_egresses` tool to measure live RTT and reachability across all egresses.
+ * @param hub - hub service owning egress probers.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createProbeEgressesTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_probe_egresses',
+    description: 'Probe real reachability and latency (RTT) to a target HTTP/HTTPS URL across all discovered egresses.',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      url: {
+        type: 'string',
+        required: true,
+        description: 'Target HTTP/HTTPS URL to probe (e.g. https://www.google.com or https://www.baidu.com).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            egressId: { type: 'string', required: true },
+            reachable: { type: 'boolean', required: true },
+            statusCode: { type: 'number' },
+            rttMs: { type: 'number' },
+            error: { type: 'string' },
+          },
+        },
+      },
+      render: (args, results) => [{
+        type: 'text',
+        text: [`Probe results for ${args.url}:`, ...results.map(r =>
+          r.reachable
+            ? `- ${r.egressId}: OK (HTTP ${r.statusCode}, ${r.rttMs}ms)`
+            : `- ${r.egressId}: FAIL (${r.error ?? 'unreachable'})`,
+        )].join('\n'),
+      }],
+    },
+    execute: async (args) => {
+      const results = await hub.probeEgresses(args.url)
+      return results.map(r => ({
+        egressId: r.egressId,
+        reachable: r.reachable,
+        ...(r.statusCode === undefined ? {} : { statusCode: r.statusCode }),
+        ...(r.rttMs === undefined ? {} : { rttMs: r.rttMs }),
+        ...(r.error === undefined ? {} : { error: r.error }),
+      }))
+    },
+  })
+}
+
+/**
+ * Create the `edge_fetch` tool allowing the brain to fetch a URL through a chosen or auto-selected egress
+ * while strictly respecting any user egress pin or one-shot override.
+ * @param hub - hub service owning egress execution.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createFetchViaEgressTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_fetch',
+    description: 'Fetch an HTTP/HTTPS URL through the network egress layer. Omit egressId to use greedy auto-selection, or pass an egressId when policy is auto. Always honors user egress overrides.',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      url: {
+        type: 'string',
+        required: true,
+        description: 'Target HTTP/HTTPS URL to fetch.',
+      },
+      egressId: {
+        type: 'string',
+        description: 'Optional egress id chosen by the brain (ignored if the user pinned an egress).',
+      },
+      method: {
+        type: 'string',
+        enum: ['GET', 'HEAD'],
+        description: 'HTTP method (defaults to GET).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          url: { type: 'string', required: true },
+          ok: { type: 'boolean', required: true },
+          usedEgressId: { type: 'string' },
+          decidedBy: { type: 'string', required: true },
+          statusCode: { type: 'number' },
+          rttMs: { type: 'number' },
+          bodyPreview: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, res) => [{
+        type: 'text',
+        text: res.ok
+          ? `Fetched ${res.url} via ${res.usedEgressId} (decidedBy=${res.decidedBy}, HTTP ${res.statusCode}, ${res.rttMs}ms)\n${res.bodyPreview ?? ''}`
+          : `Failed ${res.url} via ${res.usedEgressId ?? 'none'} (decidedBy=${res.decidedBy}): ${res.error ?? 'error'}`,
+      }],
+    },
+    execute: async (args) => {
+      const method = args.method === 'HEAD' || args.method === 'GET' ? args.method : undefined
+      const res = await hub.fetch({
+        url: args.url,
+        ...(args.egressId === undefined ? {} : { egressId: edgeEgressId(args.egressId) }),
+        ...(method === undefined ? {} : { method }),
+      })
+      return {
+        url: res.url,
+        ok: res.ok,
+        decidedBy: res.decidedBy,
+        ...(res.usedEgressId === undefined ? {} : { usedEgressId: res.usedEgressId }),
+        ...(res.statusCode === undefined ? {} : { statusCode: res.statusCode }),
+        ...(res.rttMs === undefined ? {} : { rttMs: res.rttMs }),
+        ...(res.bodyPreview === undefined ? {} : { bodyPreview: res.bodyPreview }),
+        ...(res.error === undefined ? {} : { error: res.error }),
+      }
+    },
+  })
+}
+
+/**
+ * Create the `edge_select_network_route` greedy network egress node tool.
  * @param hub - hub service owning node metrics and routing.
  * @returns tool definition registered on `ctx.tools`.
  */
@@ -195,6 +406,73 @@ export function createSelectMessageRouteTool(hub: EdgeHubService): ToolDefinitio
         }),
         ...(decision.reason === undefined ? {} : { reason: decision.reason }),
       })
+    },
+  })
+}
+
+/**
+ * Create the `edge_send_message` tool that routes and sends a message via the registered (mock or real) adapter,
+ * pausing with `needs-confirmation` when the chosen channel exceeds the risk threshold.
+ * @param hub - hub service owning messaging routes and adapters.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createSendMessageTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_send_message',
+    description: 'Route and send a message to a contact using the best online node and channel. High/medium-risk channels return needs-confirmation unless confirmed=true.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      contact: { type: 'string', required: true, description: 'Contact name in the hub.' },
+      content: { type: 'string', required: true, description: 'Message text to send.' },
+      subject: { type: 'string', description: 'Optional subject line for email.' },
+      preferredChannel: { type: 'string', enum: ['email', 'qq', 'lark', 'webhook'], description: 'Optional channel filter.' },
+      urgency: { type: 'string', enum: ['instant', 'formal'], description: 'Urgency bias.' },
+      confirmed: { type: 'boolean', description: 'Set true only after explicit human confirmation.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true },
+          channelKind: { type: 'string' },
+          address: { type: 'string' },
+          messageId: { type: 'string' },
+          mock: { type: 'boolean' },
+          reason: { type: 'string' },
+        },
+      },
+      render: (_args, res) => [{
+        type: 'text',
+        text: res.status === 'sent'
+          ? `Sent (${res.mock ? 'mock' : 'live'}) via ${res.channelKind} to ${res.address} (id=${res.messageId})`
+          : res.status === 'needs-confirmation'
+            ? `Confirmation required before sending via ${res.channelKind} to ${res.address}: ${res.reason ?? ''}`
+            : `Message unavailable: ${res.reason ?? 'no route'}`,
+      }],
+    },
+    execute: async (args) => {
+      const preferredChannel: EdgeChannelKind | undefined =
+        args.preferredChannel === 'email' || args.preferredChannel === 'qq' || args.preferredChannel === 'lark' || args.preferredChannel === 'webhook'
+          ? args.preferredChannel
+          : undefined
+      const urgency = args.urgency === 'instant' || args.urgency === 'formal' ? args.urgency : undefined
+      const res = await hub.sendMessage({
+        contact: args.contact,
+        content: args.content,
+        ...(args.subject === undefined ? {} : { subject: args.subject }),
+        ...(preferredChannel === undefined ? {} : { preferredChannel }),
+        ...(urgency === undefined ? {} : { urgency }),
+        ...(args.confirmed === undefined ? {} : { confirmed: args.confirmed }),
+      })
+      return {
+        status: res.status,
+        ...(res.route === undefined ? {} : { channelKind: res.route.channelKind, address: res.route.address }),
+        ...(res.messageId === undefined ? {} : { messageId: res.messageId }),
+        ...(res.mock === undefined ? {} : { mock: res.mock }),
+        ...(res.reason === undefined ? {} : { reason: res.reason }),
+      }
     },
   })
 }

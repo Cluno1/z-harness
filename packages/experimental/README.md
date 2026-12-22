@@ -107,6 +107,7 @@ Promotion requires a named product role, documented public behavior and limitati
 | [`sandbox-policy-git`](sandbox-policy-git/README.md) | Grants a Session in a linked worktree write access to its repository's Git directory | — |
 | [`exec-host-local`](exec-host-local/README.md) | Contributes a managed local execution process | registers on `ctx.execHosts` |
 | [`edge-hub`](edge-hub/README.md) | Single-hub layered node registry, greedy network/message routing, and inbound event aggregation for Win/Mac/Linux | `ctx.edgeHub` |
+| [`edge-cli`](edge-cli/README.md) | Interactive CLI presentation layer over `ctx.edgeHub` with egress control, slash commands, and live event display | — |
 | [`exec-host-ssh-config`](exec-host-ssh-config/README.md) | Contributes concrete OpenSSH aliases through the SSH provider | registers on `ctx.execHosts` |
 | [`exec-host`](exec-host/README.md) | Runs tool-owned functions in a daemon on another machine, with calls back to host handlers | `ctx.execHosts` |
 | [`exec-host-ssh`](exec-host-ssh/README.md) | Reaches the execution host daemon over OpenSSH with strict host-key checking | registers on `ctx.execHosts` |

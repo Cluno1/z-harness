@@ -593,6 +593,7 @@
       "@deepseek-ai/dsh-deliverable-file-references": ["./packages/deliverables/deliverable-file-references/src"],
       "@deepseek-ai/dsh-deque": ["./packages/util/deque/src"],
       "@deepseek-ai/dsh-dingtalk": ["./packages/connector/dingtalk/src"],
+      "@deepseek-ai/dsh-edge-cli": ["./packages/experimental/edge-cli/src"],
       "@deepseek-ai/dsh-edge-hub": ["./packages/experimental/edge-hub/src"],
       "@deepseek-ai/dsh-error": ["./packages/util/error/src"],
       "@deepseek-ai/dsh-exec-host": ["./packages/experimental/exec-host/src"],

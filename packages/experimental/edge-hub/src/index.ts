@@ -1,6 +1,7 @@
 /**
- * Cordis plugin mounting {@link EdgeHubService} (`ctx.edgeHub`), optional local-machine registration,
- * model-facing discovery/routing tools, and the `/edge` command for CLI and future UI layers.
+ * Cordis plugin mounting {@link EdgeHubService} (`ctx.edgeHub`), local-machine registration,
+ * local network egress auto-discovery, optional mock messaging adapters, model-facing tools,
+ * and `/edge`, `/net`, `/mock` commands for CLI and future UI layers.
  *
  * @module @deepseek-ai/dsh-edge-hub
  */
@@ -9,25 +10,63 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_PROXY_SCAN_PORTS } from './egress-discovery.ts'
 import { registerLocalNode } from './local-node.ts'
+import { defaultMockLocalChannels, emitMockInboundEvent, registerMockMessaging } from './mock-messaging.ts'
 import { EdgeHubService } from './service.ts'
-import { createListNodesTool, createSelectMessageRouteTool, createSelectNetworkRouteTool } from './tools.ts'
-import type { EdgeRiskLevel } from './types.ts'
+import {
+  createFetchViaEgressTool,
+  createListEgressesTool,
+  createListNodesTool,
+  createProbeEgressesTool,
+  createSelectMessageRouteTool,
+  createSelectNetworkRouteTool,
+  createSendMessageTool,
+} from './tools.ts'
+import { edgeEgressId, type EdgeChannelKind, type EdgeRiskLevel } from './types.ts'
 
+export { DEFAULT_PROXY_SCAN_PORTS, discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
+export { DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, executeFetchViaEgress, probeEgress } from './egress-executor.ts'
 export { detectEdgePlatform, registerLocalNode, type LocalNodeOptions } from './local-node.ts'
+export {
+  defaultMockLocalChannels,
+  emitMockInboundEvent,
+  MockChannelAdapter,
+  registerMockMessaging,
+  type MockSentMessage,
+} from './mock-messaging.ts'
 export { EdgeHubService, type EdgeHubServiceOptions } from './service.ts'
-export { createListNodesTool, createSelectMessageRouteTool, createSelectNetworkRouteTool } from './tools.ts'
+export {
+  createFetchViaEgressTool,
+  createListEgressesTool,
+  createListNodesTool,
+  createProbeEgressesTool,
+  createSelectMessageRouteTool,
+  createSelectNetworkRouteTool,
+  createSendMessageTool,
+} from './tools.ts'
 export {
   edgeChannelId,
+  edgeEgressId,
   edgeEventId,
   edgeNodeId,
   type ContactChannelEndpoint,
   type ContactRoute,
   type EdgeCapability,
+  type EdgeChannelAdapter,
   type EdgeChannelId,
   type EdgeChannelKind,
   type EdgeChannelState,
+  type EdgeEgressDecisionSource,
+  type EdgeEgressDescriptor,
+  type EdgeEgressId,
+  type EdgeEgressKind,
+  type EdgeEgressPolicy,
+  type EdgeEgressProbeResult,
+  type EdgeEgressSource,
   type EdgeEventId,
+  type EdgeFetchRequest,
+  type EdgeFetchResult,
   type EdgeNodeDescriptor,
   type EdgeNodeId,
   type EdgeNodeMetrics,
@@ -35,6 +74,8 @@ export {
   type EdgeNodeTransport,
   type EdgePlatform,
   type EdgeRiskLevel,
+  type EdgeSendMessageRequest,
+  type EdgeSendMessageResult,
   type InboundEvent,
   type MessageRouteCandidate,
   type MessageRouteDecision,
@@ -57,8 +98,14 @@ export interface Config {
   maxRecentEvents: number
   /** Automatically register the current Win/Mac/Linux host as the default local node. */
   registerLocalNode: boolean
-  /** Optional override for the local node display name. */
-  localNodeName?: string
+  /** Optional override for the local node display name (empty string uses OS hostname). */
+  localNodeName: string
+  /** Automatically discover local direct, TUN, env/system proxy, and listening proxy egresses at startup. */
+  autoDiscoverEgresses: boolean
+  /** Localhost TCP ports scanned during local egress discovery. */
+  proxyScanPorts: number[]
+  /** Register mock messaging adapters and sample contacts (`alice`, `bob`) for local testing. */
+  enableMockMessaging: boolean
 }
 
 /** Loader configuration schema and defaults. */
@@ -67,16 +114,19 @@ export const Config: z<Partial<Config>, Config> = z.object({
   requireConfirmationAtOrAbove: z.union(['low', 'medium', 'high'] as const).default('medium'),
   maxRecentEvents: z.number().min(1).default(100),
   registerLocalNode: z.boolean().default(true),
-  localNodeName: z.string(),
+  localNodeName: z.string().default(''),
+  autoDiscoverEgresses: z.boolean().default(true),
+  proxyScanPorts: z.array(z.number().min(1).max(65535)).default([...DEFAULT_PROXY_SCAN_PORTS]),
+  enableMockMessaging: z.boolean().default(true),
 })
 
 /**
- * Mount {@link EdgeHubService}, register the local machine node when enabled,
- * and attach model tools and the `/edge` command if the profile provides those registries.
+ * Mount {@link EdgeHubService}, register the local machine node and auto-discovered egresses,
+ * optionally attach mock messaging adapters, and register model tools plus `/edge`, `/net`, `/mock` commands.
  * @param ctx - Cordis context owning the service and registrations.
  * @param config - validated plugin configuration.
  */
-export function apply(ctx: Context, config: Config): void {
+export async function apply(ctx: Context, config: Config): Promise<void> {
   const hub = new EdgeHubService(ctx, {
     heartbeatTimeoutMs: config.heartbeatTimeoutMs,
     requireConfirmationAtOrAbove: config.requireConfirmationAtOrAbove,
@@ -84,14 +134,29 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   if (config.registerLocalNode) {
-    const localOptions = config.localNodeName === undefined ? {} : { name: config.localNodeName }
+    const localOptions = {
+      ...(config.localNodeName.trim() === '' ? {} : { name: config.localNodeName }),
+      ...(config.enableMockMessaging ? { channels: defaultMockLocalChannels() } : {}),
+    }
     ctx.effect(() => registerLocalNode(hub, localOptions))
+  }
+
+  if (config.enableMockMessaging) {
+    ctx.effect(() => registerMockMessaging(hub))
+  }
+
+  if (config.autoDiscoverEgresses) {
+    await hub.refreshLocalEgresses({ scanPorts: config.proxyScanPorts })
   }
 
   ctx.inject(['tools'], (toolCtx) => {
     toolCtx.effect(() => toolCtx.tools.register(createListNodesTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createListEgressesTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createProbeEgressesTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createFetchViaEgressTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createSelectNetworkRouteTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createSelectMessageRouteTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createSendMessageTool(hub)))
   })
 
   ctx.inject(['commands'], (cmdCtx) => {
@@ -115,6 +180,106 @@ export function apply(ctx: Context, config: Config): void {
           return { kind: 'success', text }
         }
         return { kind: 'error', text: `Unknown /edge subcommand "${sub}". Use "nodes" or "events".` }
+      },
+    }))
+
+    cmdCtx.effect(() => cmdCtx.commands.register({
+      name: 'net',
+      description: 'Inspect auto-discovered network egresses, probe RTT, or pin an egress (default: auto brain decision).',
+      handler: async (invocation) => {
+        const parts = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
+        const action = parts[0] ?? 'list'
+
+        if (action === 'list' || action === 'refresh') {
+          const egresses = action === 'refresh'
+            ? await hub.refreshLocalEgresses({ scanPorts: config.proxyScanPorts })
+            : hub.listEgresses()
+          const policy = hub.getEgressPolicy()
+          const once = hub.getNextTurnEgressOverride()
+          const header = once !== undefined
+            ? `Mode: one-shot -> ${once} (fallback: ${policy.mode === 'pinned' ? policy.egressId : 'auto'})`
+            : policy.mode === 'pinned'
+              ? `Mode: pinned -> ${policy.egressId}`
+              : 'Mode: auto (brain decides)'
+          const lines = egresses.map((e) => {
+            const rtt = e.lastRttMs === undefined ? '' : ` rtt=${e.lastRttMs}ms`
+            const note = e.note === undefined ? '' : ` (${e.note})`
+            return `  ${e.id}  [${e.kind}/${e.source}]  ${e.name}${rtt}${note}`
+          })
+          return { kind: 'success', text: [header, ...lines].join('\n') }
+        }
+
+        if (action === 'use') {
+          const target = parts[1]
+          if (!target) return { kind: 'error', text: 'Usage: /net use <egressId|auto>' }
+          if (target === 'auto') {
+            hub.setEgressPolicy({ mode: 'auto' })
+            return { kind: 'success', text: 'Egress policy set to auto (brain decides).' }
+          }
+          try {
+            hub.setEgressPolicy({ mode: 'pinned', egressId: edgeEgressId(target) })
+            return { kind: 'success', text: `Egress policy pinned to ${target}.` }
+          } catch (err: unknown) {
+            return { kind: 'error', text: err instanceof Error ? err.message : String(err) }
+          }
+        }
+
+        if (action === 'once') {
+          const target = parts[1]
+          if (!target) return { kind: 'error', text: 'Usage: /net once <egressId|clear>' }
+          if (target === 'clear') {
+            hub.setNextTurnEgressOverride(undefined)
+            return { kind: 'success', text: 'Cleared one-shot egress override.' }
+          }
+          try {
+            hub.setNextTurnEgressOverride(edgeEgressId(target))
+            return { kind: 'success', text: `Next network request will force egress ${target}.` }
+          } catch (err: unknown) {
+            return { kind: 'error', text: err instanceof Error ? err.message : String(err) }
+          }
+        }
+
+        if (action === 'probe') {
+          const url = parts[1] ?? 'https://www.baidu.com'
+          const results = await hub.probeEgresses(url)
+          const text = [
+            `Probe ${url}:`,
+            ...results.map(r => r.reachable
+              ? `  ${r.egressId}: OK (HTTP ${r.statusCode}, ${r.rttMs}ms)`
+              : `  ${r.egressId}: FAIL (${r.error ?? 'unreachable'})`),
+          ].join('\n')
+          return { kind: 'success', text }
+        }
+
+        return { kind: 'error', text: 'Usage: /net [list|refresh|probe <url>|use <egressId|auto>|once <egressId>]' }
+      },
+    }))
+
+    cmdCtx.effect(() => cmdCtx.commands.register({
+      name: 'mock',
+      description: 'Inspect mock contacts or simulate an inbound cross-node message event.',
+      handler: (invocation) => {
+        const parts = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
+        const action = parts[0] ?? 'contacts'
+        if (action === 'contacts') {
+          const contacts = hub.listContacts()
+          const text = contacts.length === 0
+            ? 'No contacts configured.'
+            : contacts.map(c => `${c.contact}: ${c.endpoints.map(e => `${e.kind}=${e.address}(pref=${e.preference})`).join(', ')}`).join('\n')
+          return { kind: 'success', text }
+        }
+        if (action === 'inbound') {
+          const rawKind = parts[1] ?? 'email'
+          const channelKind: EdgeChannelKind =
+            rawKind === 'email' || rawKind === 'qq' || rawKind === 'lark' || rawKind === 'webhook'
+              ? rawKind
+              : 'email'
+          const from = parts[2] ?? 'alice@mock.example'
+          const subject = parts.slice(3).join(' ') || 'Mock inbound notification'
+          const evt = emitMockInboundEvent(hub, { channelKind, from, subject })
+          return { kind: 'success', text: `Emitted mock inbound event ${evt.id}: [${evt.channelKind}] ${evt.from} — ${evt.subject}` }
+        }
+        return { kind: 'error', text: 'Usage: /mock [contacts | inbound <email|qq|lark|webhook> <from> <subject>]' }
       },
     }))
   })

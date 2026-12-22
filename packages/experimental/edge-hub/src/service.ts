@@ -1,20 +1,33 @@
 /**
  * Single-hub orchestration service: manages Win/Mac/Linux node registrations,
- * heartbeat liveness, greedy network/message routing, and unified inbound event delivery.
+ * heartbeat liveness, local/remote network egresses with user-override vs brain-auto policy,
+ * greedy network/message routing, pluggable channel adapters, and unified inbound event delivery.
  *
  * @module @deepseek-ai/dsh-edge-hub
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
+import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
 import type {
   ContactRoute,
   EdgeCapability,
+  EdgeChannelAdapter,
   EdgeChannelKind,
+  EdgeEgressDecisionSource,
+  EdgeEgressDescriptor,
+  EdgeEgressId,
+  EdgeEgressPolicy,
+  EdgeEgressProbeResult,
+  EdgeFetchRequest,
+  EdgeFetchResult,
   EdgeNodeDescriptor,
   EdgeNodeId,
   EdgeNodeMetrics,
   EdgeNodeSnapshot,
   EdgeRiskLevel,
+  EdgeSendMessageRequest,
+  EdgeSendMessageResult,
   InboundEvent,
   MessageRouteCandidate,
   MessageRouteDecision,
@@ -45,6 +58,14 @@ declare module '@deepseek-ai/cordis' {
      * @param event - normalized inbound event.
      */
     'edge-hub/inbound-event'(event: InboundEvent): void
+
+    /**
+     * Emitted when the user changes the egress routing policy (`auto` vs `pinned`) or one-shot override.
+     * @mode emit
+     * @param policy - active persistent policy.
+     * @param nextTurnOverride - optional one-shot egress override for the next turn.
+     */
+    'edge-hub/egress-policy-changed'(policy: EdgeEgressPolicy, nextTurnOverride?: EdgeEgressId): void
   }
 }
 
@@ -76,15 +97,19 @@ const LOAD_WEIGHT_MS = 100
 const PLATFORM_BONUS_MS = 20
 
 /**
- * Central hub service coordinating registered machine nodes, greedy routing decisions,
- * and cross-node inbound event aggregation.
+ * Central hub service coordinating registered machine nodes, network egress discovery & policy,
+ * greedy routing decisions, channel adapters, and cross-node inbound event aggregation.
  */
 export class EdgeHubService extends Service {
   private readonly nodes = new Map<EdgeNodeId, EdgeNodeDescriptor>()
+  private readonly egresses = new Map<EdgeEgressId, EdgeEgressDescriptor>()
   private readonly contacts = new Map<string, ContactRoute>()
+  private readonly channelAdapters = new Map<EdgeChannelKind, EdgeChannelAdapter>()
   private readonly recentEvents: InboundEvent[] = []
   private readonly now: () => number
   private readonly options: EdgeHubServiceOptions
+  private egressPolicy: EdgeEgressPolicy = { mode: 'auto' }
+  private nextTurnEgressOverride: EdgeEgressId | undefined
 
   constructor(ctx: Context, options: EdgeHubServiceOptions) {
     super(ctx, 'edgeHub')
@@ -158,6 +183,202 @@ export class EdgeHubService extends Service {
   }
 
   /**
+   * Register or update a concrete network egress descriptor.
+   * @param egress - egress metadata (direct, proxy, or TUN).
+   * @returns disposer that unregisters this egress.
+   */
+  registerEgress(egress: EdgeEgressDescriptor): () => void {
+    this.egresses.set(egress.id, egress)
+    return () => {
+      this.egresses.delete(egress.id)
+    }
+  }
+
+  /**
+   * Discover all local network egresses (direct interface, TUN, env/system proxy, listening proxy ports)
+   * and register them in the hub.
+   * @param options - optional discovery parameters.
+   * @returns list of discovered egresses registered on the hub.
+   */
+  async refreshLocalEgresses(options?: DiscoverLocalEgressOptions): Promise<readonly EdgeEgressDescriptor[]> {
+    const discovered = await discoverLocalEgresses(options)
+    for (const egress of discovered) {
+      const previous = this.egresses.get(egress.id)
+      this.egresses.set(egress.id, {
+        ...egress,
+        ...(previous?.lastRttMs === undefined ? {} : { lastRttMs: previous.lastRttMs }),
+        ...(previous?.reachable === undefined ? {} : { reachable: previous.reachable }),
+        ...(previous?.lastProbedAt === undefined ? {} : { lastProbedAt: previous.lastProbedAt }),
+      })
+    }
+    return this.listEgresses()
+  }
+
+  /**
+   * List all registered network egresses (direct first, then proxies, then TUN metadata).
+   * @returns ordered egress descriptors.
+   */
+  listEgresses(): readonly EdgeEgressDescriptor[] {
+    const kindOrder: Readonly<Record<EdgeEgressDescriptor['kind'], number>> = {
+      direct: 0,
+      'http-proxy': 1,
+      'socks-proxy': 2,
+      tun: 3,
+    }
+    return [...this.egresses.values()].sort(
+      (a, b) => kindOrder[a.kind] - kindOrder[b.kind] || a.id.localeCompare(b.id),
+    )
+  }
+
+  /**
+   * Look up one egress descriptor by id.
+   * @param egressId - target egress id.
+   * @returns egress descriptor, or undefined if not registered.
+   */
+  getEgress(egressId: EdgeEgressId): EdgeEgressDescriptor | undefined {
+    return this.egresses.get(egressId)
+  }
+
+  /**
+   * Read the active persistent egress policy (`auto` = brain decides; `pinned` = user locked one egress).
+   * @returns current egress policy.
+   */
+  getEgressPolicy(): EdgeEgressPolicy {
+    return this.egressPolicy
+  }
+
+  /**
+   * Set the persistent user egress policy (`{ mode: 'auto' }` or `{ mode: 'pinned', egressId }`).
+   * @param policy - new policy.
+   */
+  setEgressPolicy(policy: EdgeEgressPolicy): void {
+    if (policy.mode === 'pinned' && !this.egresses.has(policy.egressId)) {
+      throw new Error(`Unknown egress "${policy.egressId}"`)
+    }
+    this.egressPolicy = policy
+    this.ctx.emit('edge-hub/egress-policy-changed', this.egressPolicy, this.nextTurnEgressOverride)
+  }
+
+  /**
+   * Pin an egress for the next single network action/turn only; reverts to persistent policy afterward.
+   * @param egressId - egress id to force once, or undefined to clear.
+   */
+  setNextTurnEgressOverride(egressId: EdgeEgressId | undefined): void {
+    if (egressId !== undefined && !this.egresses.has(egressId)) {
+      throw new Error(`Unknown egress "${egressId}"`)
+    }
+    this.nextTurnEgressOverride = egressId
+    this.ctx.emit('edge-hub/egress-policy-changed', this.egressPolicy, this.nextTurnEgressOverride)
+  }
+
+  /**
+   * Peek at the pending one-shot egress override without consuming it.
+   * @returns pending one-shot egress id, if any.
+   */
+  getNextTurnEgressOverride(): EdgeEgressId | undefined {
+    return this.nextTurnEgressOverride
+  }
+
+  /**
+   * Probe all registered (or selected) HTTP-capable egresses against `targetUrl` in parallel
+   * and cache the measured reachability and RTT on each egress descriptor.
+   * @param targetUrl - HTTP/HTTPS URL to probe.
+   * @param timeoutMs - optional per-egress timeout in milliseconds.
+   * @returns probe results ordered by reachability then lowest RTT.
+   */
+  async probeEgresses(targetUrl: string, timeoutMs?: number): Promise<readonly EdgeEgressProbeResult[]> {
+    const targets = this.listEgresses()
+    const results = await Promise.all(targets.map(async (egress) => {
+      const result = await probeEgress(egress, targetUrl, timeoutMs)
+      this.egresses.set(egress.id, {
+        ...egress,
+        reachable: result.reachable,
+        lastProbedAt: result.probedAt,
+        ...(result.rttMs === undefined ? {} : { lastRttMs: result.rttMs }),
+      })
+      return result
+    }))
+    return results.sort((a, b) => {
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1
+      return (a.rttMs ?? Number.POSITIVE_INFINITY) - (b.rttMs ?? Number.POSITIVE_INFINITY)
+    })
+  }
+
+  /**
+   * Fetch a URL through the network egress layer.
+   * Precedence:
+   * 1. User one-shot override (`setNextTurnEgressOverride`) — consumed on use;
+   * 2. User persistent pin (`setEgressPolicy({ mode: 'pinned', egressId })`);
+   * 3. Brain-selected `request.egressId` (when policy is `auto`);
+   * 4. Greedy automatic selection (lowest cached RTT among HTTP-capable egresses, with automatic fallback).
+   * @param request - fetch parameters and optional brain egress choice.
+   * @returns structured fetch result naming which egress ran and who decided it.
+   */
+  async fetch(request: EdgeFetchRequest): Promise<EdgeFetchResult> {
+    const { candidates, decidedBy } = this.resolveFetchCandidates(request.egressId)
+    if (candidates.length === 0) {
+      return {
+        url: request.url,
+        ok: false,
+        decidedBy,
+        error: 'No HTTP-capable egress is registered',
+        fallbacksTried: [],
+      }
+    }
+
+    const tried: EdgeEgressId[] = []
+    let lastError = 'Unknown fetch failure'
+    let lastRttMs = 0
+
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i]
+      if (candidate === undefined) continue
+      const outcome = await executeFetchViaEgress(candidate, request.url, {
+        ...(request.method === undefined ? {} : { method: request.method }),
+        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+        ...(request.maxBodyChars === undefined ? {} : { maxBodyChars: request.maxBodyChars }),
+      })
+      lastRttMs = outcome.rttMs
+      this.egresses.set(candidate.id, {
+        ...candidate,
+        reachable: outcome.ok,
+        lastRttMs: outcome.rttMs,
+        lastProbedAt: this.now(),
+      })
+
+      if (outcome.ok) {
+        return {
+          url: request.url,
+          ok: true,
+          usedEgressId: candidate.id,
+          usedEgressName: candidate.name,
+          decidedBy,
+          ...(outcome.statusCode === undefined ? {} : { statusCode: outcome.statusCode }),
+          rttMs: outcome.rttMs,
+          ...(outcome.bodyPreview === undefined ? {} : { bodyPreview: outcome.bodyPreview }),
+          fallbacksTried: tried,
+        }
+      }
+
+      tried.push(candidate.id)
+      lastError = outcome.error ?? lastError
+      // User-forced egresses never silently fall back to another egress.
+      if (decidedBy === 'user-once' || decidedBy === 'user-pinned') break
+    }
+
+    const primary = candidates[0]
+    return {
+      url: request.url,
+      ok: false,
+      ...(primary === undefined ? {} : { usedEgressId: primary.id, usedEgressName: primary.name }),
+      decidedBy,
+      rttMs: lastRttMs,
+      error: lastError,
+      fallbacksTried: tried,
+    }
+  }
+
+  /**
    * Register or update a contact's reachable channel endpoints for message routing.
    * @param route - contact route entry.
    * @returns disposer that removes this contact entry.
@@ -175,6 +396,73 @@ export class EdgeHubService extends Service {
    */
   listContacts(): readonly ContactRoute[] {
     return [...this.contacts.values()].sort((a, b) => a.contact.localeCompare(b.contact))
+  }
+
+  /**
+   * Register a black-box messaging channel adapter (mock or real IM/email implementation).
+   * @param adapter - channel adapter keyed by `adapter.kind`.
+   * @returns disposer that removes this adapter.
+   */
+  registerChannelAdapter(adapter: EdgeChannelAdapter): () => void {
+    this.channelAdapters.set(adapter.kind, adapter)
+    return () => {
+      if (this.channelAdapters.get(adapter.kind) === adapter) {
+        this.channelAdapters.delete(adapter.kind)
+      }
+    }
+  }
+
+  /**
+   * Route and deliver a message to a contact via the registered channel adapter.
+   * When the selected channel requires human confirmation and `request.confirmed` is not true,
+   * returns `{ status: 'needs-confirmation', route }` without invoking the adapter.
+   * @param request - message payload, contact, and optional confirmation flag.
+   * @returns delivery receipt, confirmation gate, or unavailable diagnostic.
+   */
+  async sendMessage(request: EdgeSendMessageRequest): Promise<EdgeSendMessageResult> {
+    const decision = this.selectMessageRoute({
+      contact: request.contact,
+      ...(request.preferredChannel === undefined ? {} : { preferredChannel: request.preferredChannel }),
+      ...(request.urgency === undefined ? {} : { urgency: request.urgency }),
+    })
+    const route = decision.selected
+    if (route === undefined) {
+      return {
+        status: 'unavailable',
+        reason: decision.reason ?? `No available route for contact "${request.contact}"`,
+      }
+    }
+
+    if (route.requiresConfirmation && !request.confirmed) {
+      return {
+        status: 'needs-confirmation',
+        route,
+        reason: `Channel "${route.channelKind}" on node "${route.nodeName}" has risk="${route.riskLevel}" and requires explicit user confirmation before sending.`,
+      }
+    }
+
+    const adapter = this.channelAdapters.get(route.channelKind)
+    if (adapter === undefined) {
+      return {
+        status: 'unavailable',
+        route,
+        reason: `No channel adapter registered for "${route.channelKind}"`,
+      }
+    }
+
+    const receipt = await adapter.send({
+      nodeId: route.nodeId,
+      channelId: route.channelId,
+      address: route.address,
+      content: request.content,
+      ...(request.subject === undefined ? {} : { subject: request.subject }),
+    })
+    return {
+      status: 'sent',
+      route,
+      messageId: receipt.messageId,
+      ...(receipt.mock === undefined ? {} : { mock: receipt.mock }),
+    }
   }
 
   /**
@@ -298,6 +586,42 @@ export class EdgeHubService extends Service {
       return [...this.recentEvents]
     }
     return limit <= 0 ? [] : this.recentEvents.slice(-limit)
+  }
+
+  private resolveFetchCandidates(brainEgressId?: EdgeEgressId): {
+    readonly candidates: readonly EdgeEgressDescriptor[]
+    readonly decidedBy: EdgeEgressDecisionSource
+  } {
+    if (this.nextTurnEgressOverride !== undefined) {
+      const forcedId = this.nextTurnEgressOverride
+      this.nextTurnEgressOverride = undefined
+      this.ctx.emit('edge-hub/egress-policy-changed', this.egressPolicy, undefined)
+      const found = this.egresses.get(forcedId)
+      return { candidates: found === undefined ? [] : [found], decidedBy: 'user-once' }
+    }
+
+    if (this.egressPolicy.mode === 'pinned') {
+      const found = this.egresses.get(this.egressPolicy.egressId)
+      return { candidates: found === undefined ? [] : [found], decidedBy: 'user-pinned' }
+    }
+
+    const httpCapable = this.listEgresses().filter(e => e.kind === 'direct' || e.kind === 'http-proxy')
+    const ordered = [...httpCapable].sort((a, b) => {
+      const aReach = a.reachable === false ? 1 : 0
+      const bReach = b.reachable === false ? 1 : 0
+      if (aReach !== bReach) return aReach - bReach
+      return (a.lastRttMs ?? Number.POSITIVE_INFINITY) - (b.lastRttMs ?? Number.POSITIVE_INFINITY)
+    })
+
+    if (brainEgressId !== undefined) {
+      const preferred = this.egresses.get(brainEgressId)
+      if (preferred !== undefined) {
+        const rest = ordered.filter(e => e.id !== preferred.id)
+        return { candidates: [preferred, ...rest], decidedBy: 'brain' }
+      }
+    }
+
+    return { candidates: ordered, decidedBy: 'greedy-auto' }
   }
 
   private toSnapshot(node: EdgeNodeDescriptor): EdgeNodeSnapshot {

@@ -19,6 +19,18 @@ export type EdgeChannelId = Branded<'EdgeChannelId'>
 /** Opaque identifier of a normalized cross-node inbound event. */
 export type EdgeEventId = Branded<'EdgeEventId'>
 
+/** Opaque identifier of a discovered or configured network egress. */
+export type EdgeEgressId = Branded<'EdgeEgressId'>
+
+/**
+ * Brand a validated egress identifier string.
+ * @param id - non-empty egress identifier.
+ * @returns branded egress id.
+ */
+export function edgeEgressId(id: string): EdgeEgressId {
+  return brandString<EdgeEgressId>(id)
+}
+
 /**
  * Brand a validated node identifier string.
  * @param id - non-empty node identifier.
@@ -243,4 +255,148 @@ export interface EdgeNodeTransport {
   readonly name: string
   /** Probe a target from a specific node and return observed RTT in milliseconds, or undefined if unreachable. */
   probeTarget?(nodeId: EdgeNodeId, target: string, signal?: AbortSignal): Promise<number | undefined>
+}
+
+/** Category of a network egress on a node. */
+export type EdgeEgressKind = 'direct' | 'http-proxy' | 'socks-proxy' | 'tun'
+
+/** How an egress was discovered or registered. */
+export type EdgeEgressSource = 'local-interface' | 'env' | 'system' | 'port-scan' | 'manual'
+
+/** Descriptor of one concrete network egress (direct, local proxy, system proxy, or TUN interface). */
+export interface EdgeEgressDescriptor {
+  /** Unique egress identifier (e.g. `local:direct`, `local:proxy-7897`). */
+  readonly id: EdgeEgressId
+  /** Node that owns this egress. */
+  readonly nodeId: EdgeNodeId
+  /** Human-readable display label. */
+  readonly name: string
+  /** Egress transport kind. */
+  readonly kind: EdgeEgressKind
+  /** Discovery source. */
+  readonly source: EdgeEgressSource
+  /** Proxy URL when `kind` is `http-proxy` or `socks-proxy`. */
+  readonly proxyUrl?: string
+  /** OS network interface name when discovered from interfaces (e.g. `en1`, `utun4`). */
+  readonly interfaceName?: string
+  /** Local IP address of the interface, when known. */
+  readonly address?: string
+  /** Additional operator/brain hint (e.g. active Fake-IP TUN notice). */
+  readonly note?: string
+  /** Latest measured RTT in milliseconds, if probed. */
+  readonly lastRttMs?: number
+  /** Latest reachability result, if probed. */
+  readonly reachable?: boolean
+  /** Unix epoch timestamp (ms) of the latest probe. */
+  readonly lastProbedAt?: number
+}
+
+/** User-controlled egress policy: either delegated to the agent brain (`auto`) or pinned to one egress. */
+export type EdgeEgressPolicy =
+  | { readonly mode: 'auto' }
+  | { readonly mode: 'pinned'; readonly egressId: EdgeEgressId }
+
+/** Outcome of probing one egress against a target URL. */
+export interface EdgeEgressProbeResult {
+  /** Egress that was probed. */
+  readonly egressId: EdgeEgressId
+  /** Egress display name. */
+  readonly egressName: string
+  /** Target URL probed. */
+  readonly targetUrl: string
+  /** Whether the target responded over this egress. */
+  readonly reachable: boolean
+  /** HTTP status code when reachable. */
+  readonly statusCode?: number
+  /** Round-trip time in milliseconds when reachable. */
+  readonly rttMs?: number
+  /** Diagnostic error message when unreachable. */
+  readonly error?: string
+  /** Unix epoch timestamp (ms) when the probe completed. */
+  readonly probedAt: number
+}
+
+/** Request to fetch a URL through the hub's network egress layer. */
+export interface EdgeFetchRequest {
+  /** Target HTTP/HTTPS URL. */
+  readonly url: string
+  /** HTTP method (defaults to `GET`). */
+  readonly method?: 'GET' | 'HEAD'
+  /** Optional egress chosen by the brain when user policy is `auto`. */
+  readonly egressId?: EdgeEgressId
+  /** Maximum response body characters to retain in `bodyPreview`. */
+  readonly maxBodyChars?: number
+  /** Timeout in milliseconds. */
+  readonly timeoutMs?: number
+}
+
+/** Who determined the egress used for a fetch call. */
+export type EdgeEgressDecisionSource = 'user-once' | 'user-pinned' | 'brain' | 'greedy-auto'
+
+/** Structured outcome of fetching a URL through the hub's network egress layer. */
+export interface EdgeFetchResult {
+  /** Target URL fetched. */
+  readonly url: string
+  /** Whether the request succeeded. */
+  readonly ok: boolean
+  /** Egress id actually used. */
+  readonly usedEgressId?: EdgeEgressId
+  /** Egress display name actually used. */
+  readonly usedEgressName?: string
+  /** Whether user override, brain choice, or greedy fallback determined the egress. */
+  readonly decidedBy: EdgeEgressDecisionSource
+  /** HTTP status code when `ok` is true. */
+  readonly statusCode?: number
+  /** Round-trip time in milliseconds. */
+  readonly rttMs?: number
+  /** Truncated UTF-8 text preview of the response body. */
+  readonly bodyPreview?: string
+  /** Diagnostic error message when `ok` is false. */
+  readonly error?: string
+  /** Other egress ids attempted before succeeding or failing. */
+  readonly fallbacksTried: readonly EdgeEgressId[]
+}
+
+/** Black-box messaging channel adapter implemented by mock or real IM/email providers. */
+export interface EdgeChannelAdapter {
+  /** Channel family served by this adapter. */
+  readonly kind: EdgeChannelKind
+  /** Deliver one message through the specified node and recipient address. */
+  send(request: {
+    readonly nodeId: EdgeNodeId
+    readonly channelId: EdgeChannelId
+    readonly address: string
+    readonly content: string
+    readonly subject?: string
+  }): Promise<{ readonly messageId: string; readonly deliveredAt: number; readonly mock?: boolean }>
+}
+
+/** Request to route and optionally send a message to a contact. */
+export interface EdgeSendMessageRequest {
+  /** Contact identifier in the hub's contact table. */
+  readonly contact: string
+  /** Message text body. */
+  readonly content: string
+  /** Optional subject line (used by email channels). */
+  readonly subject?: string
+  /** Optional explicit channel filter. */
+  readonly preferredChannel?: EdgeChannelKind
+  /** Urgency bias (`instant` prefers IM, `formal` prefers email). */
+  readonly urgency?: 'instant' | 'formal'
+  /** Set true only after the user explicitly confirms sending over a confirmation-gated channel. */
+  readonly confirmed?: boolean
+}
+
+/** Outcome of attempting to route and send a message through the messaging layer. */
+export interface EdgeSendMessageResult {
+  /** Delivery outcome. */
+  readonly status: 'sent' | 'needs-confirmation' | 'unavailable'
+  /** Selected route candidate, if any. */
+  readonly route?: MessageRouteCandidate
+  /** Adapter receipt id when `status === 'sent'`. */
+  readonly messageId?: string
+  /** Whether the send was handled by a mock adapter. */
+  readonly mock?: boolean
+  /** Human-readable explanation when confirmation is required or delivery is unavailable. */
+  readonly reason?: string
 }
