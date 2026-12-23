@@ -24,6 +24,26 @@ import {
   type EdgeHubService,
 } from '@deepseek-ai/dsh-edge-hub'
 import z from '@deepseek-ai/schemastery'
+import {
+  createTerminalStyle,
+  renderApprovalBox,
+  renderBannerCard,
+  renderBrainFooter,
+  renderStatusBar,
+  startThinkingSpinner,
+  type TerminalStyle,
+} from './tui.ts'
+
+export {
+  createTerminalStyle,
+  renderApprovalBox,
+  renderBannerCard,
+  renderBrainFooter,
+  renderStatusBar,
+  startThinkingSpinner,
+  type TerminalStyle,
+  type ThinkingSpinner,
+} from './tui.ts'
 
 /** Cordis plugin name. */
 export const name = 'edge-cli'
@@ -41,7 +61,7 @@ export interface Config {
 
 /** Loader configuration schema and defaults. */
 export const Config: z<Partial<Config>, Config> = z.object({
-  prompt: z.string().default('edge> '),
+  prompt: z.string().default('❯ '),
   autoStart: z.boolean().default(true),
 })
 
@@ -61,13 +81,18 @@ export class EdgeCliController {
   private readonly ctx: Context
   private readonly hub: EdgeHubService
   private readonly io: EdgeCliIo
+  private readonly style: TerminalStyle
+  private readonly isTty: boolean
   private readonly recentHistory: BrainTurnHistoryItem[] = []
   private readonly maxHistoryItems = 12
+  private pendingApprovalResolve: ((approved: boolean) => void) | undefined
 
   constructor(ctx: Context, hub: EdgeHubService, io: EdgeCliIo) {
     this.ctx = ctx
     this.hub = hub
     this.io = io
+    this.isTty = 'isTTY' in io.output && Boolean((io.output as { isTTY?: boolean }).isTTY)
+    this.style = createTerminalStyle(this.isTty)
   }
 
   /**
@@ -76,6 +101,16 @@ export class EdgeCliController {
    * @returns `'continue'` to keep reading, or `'exit'` to end the session.
    */
   async handleLine(rawLine: string): Promise<'continue' | 'exit'> {
+    if (this.pendingApprovalResolve !== undefined) {
+      const resolve = this.pendingApprovalResolve
+      this.pendingApprovalResolve = undefined
+      const normalized = rawLine.trim().toLowerCase()
+      const approved = normalized === 'y' || normalized === 'yes'
+      this.writeLine(approved ? this.style.green('✓ Approved once.') : this.style.yellow('✗ Rejected.'))
+      resolve(approved)
+      return 'continue'
+    }
+
     const line = rawLine.trim()
     if (line === '') return 'continue'
 
@@ -86,6 +121,11 @@ export class EdgeCliController {
 
     if (line === '/help') {
       this.writeLine(HELP_TEXT)
+      return 'continue'
+    }
+
+    if (line === '/status') {
+      this.writeLine(renderBannerCard(this.hub, this.style))
       return 'continue'
     }
 
@@ -132,27 +172,56 @@ export class EdgeCliController {
    */
   async runLoop(prompt: string): Promise<void> {
     const disposeInbound = this.ctx.on('edge-hub/inbound-event', (event) => {
-      this.writeLine(`\n[inbound/${event.channelKind}] ${event.from}: ${event.subject}`)
+      this.writeLine(`\n${this.style.cyan(`[inbound/${event.channelKind}]`)} ${this.style.bold(event.from)}: ${event.subject}`)
     })
+    // Denoise high-frequency heartbeat `updated` events; only surface real join/leave transitions.
     const disposeNode = this.ctx.on('edge-hub/node-changed', (node, action) => {
-      this.writeLine(`\n[node/${action}] ${node.name} (${node.platform}, ${node.online ? 'online' : 'offline'})`)
+      if (action === 'updated') return
+      const badge = action === 'registered'
+        ? this.style.green(`+ ${node.name} (${node.platform}) online`)
+        : this.style.yellow(`- ${node.name} (${node.platform}) offline`)
+      this.writeLine(`\n${badge}`)
+    })
+    // Wire interactive terminal approval into the local Execution Layer Gateway.
+    const disposeApprover = this.hub.registerExecutionApprover((req) => {
+      return new Promise<boolean>((resolve) => {
+        this.writeLine(`\n${renderApprovalBox(req, this.style)}`)
+        this.pendingApprovalResolve = resolve
+        this.io.output.write(this.style.bold('Allow once? [y/N]: '))
+      })
     })
 
-    const isTty = 'isTTY' in this.io.input && Boolean((this.io.input as { isTTY?: boolean }).isTTY)
-    const rl = createInterface({ input: this.io.input, output: this.io.output, terminal: isTty })
-    this.writeLine('z-harness edge-cli ready. Type /help for commands, /quit to exit.')
+    const inputIsTty = 'isTTY' in this.io.input && Boolean((this.io.input as { isTTY?: boolean }).isTTY)
+    const rl = createInterface({ input: this.io.input, output: this.io.output, terminal: inputIsTty })
+    this.writeLine(renderBannerCard(this.hub, this.style))
     try {
-      this.io.output.write(prompt)
+      this.writePrompt(prompt)
       for await (const answer of rl) {
         const next = await this.handleLine(answer)
         if (next === 'exit') break
-        this.io.output.write(prompt)
+        if (this.pendingApprovalResolve === undefined) {
+          this.writePrompt(prompt)
+        }
       }
     } finally {
+      if (this.pendingApprovalResolve !== undefined) {
+        const resolve = this.pendingApprovalResolve
+        this.pendingApprovalResolve = undefined
+        resolve(false)
+      }
       rl.close()
+      disposeApprover()
       disposeInbound()
       disposeNode()
     }
+  }
+
+  private writePrompt(prompt: string): void {
+    if (this.isTty) {
+      this.writeLine('')
+      this.writeLine(renderStatusBar(this.hub, this.style))
+    }
+    this.io.output.write(this.style.cyan(prompt))
   }
 
   private async handleBrainCommand(argText: string): Promise<'continue' | 'exit'> {
@@ -464,18 +533,31 @@ export class EdgeCliController {
   }
 
   private async runAgentTurn(promptText: string): Promise<void> {
+    const previewRoute = this.hub.selectBrainRoute()
+    const spinnerLabel = previewRoute.selected !== undefined
+      ? `Thinking via ${previewRoute.selected.nodeName}`
+      : 'Routing brain turn'
+    const spinner = startThinkingSpinner(this.io.output, spinnerLabel, this.style)
     let streamed = false
-    const result = await this.hub.runBrainTurn({
-      prompt: promptText,
-      history: this.recentHistory,
-      onDelta: (delta) => {
-        streamed = true
-        this.io.output.write(delta)
-      },
-    })
+    let result
+    try {
+      result = await this.hub.runBrainTurn({
+        prompt: promptText,
+        history: this.recentHistory,
+        onDelta: (delta) => {
+          if (!streamed) {
+            spinner.stop()
+            streamed = true
+          }
+          this.io.output.write(delta)
+        },
+      })
+    } finally {
+      spinner.stop()
+    }
 
     if (!result.ok) {
-      this.writeLine(`(Brain unavailable: ${result.error ?? 'unknown error'}; slash commands /brain, /net, /edge, /mock still work.)`)
+      this.writeLine(this.style.red(`(Brain unavailable: ${result.error ?? 'unknown error'}; slash commands /status, /brain, /net, /ls, /gate still work.)`))
       return
     }
 
@@ -485,11 +567,7 @@ export class EdgeCliController {
       this.writeLine(result.text)
     }
 
-    const modelTag = result.usedModel ? ` / ${result.usedModel}` : ''
-    const failoverTag = result.failoversTried.length > 0
-      ? ` (failover from ${result.failoversTried.join(', ')})`
-      : ''
-    this.writeLine(`[brain: ${result.usedNodeName ?? 'unknown'}${modelTag}${failoverTag}]`)
+    this.writeLine(renderBrainFooter(result, this.style))
 
     this.recentHistory.push({ role: 'user', text: promptText }, { role: 'assistant', text: result.text })
     if (this.recentHistory.length > this.maxHistoryItems) {
@@ -504,6 +582,7 @@ export class EdgeCliController {
 
 const HELP_TEXT = [
   'Commands:',
+  '  /status                            Show dashboard card (node, brain, relay, execution gateway)',
   '  /brain list                        List online brain nodes, priorities, and available models',
   '  /brain use <node|auto>             Pin a brain node or restore greedy auto failover',
   '  /brain model <model|auto>          Pin a model/alias (e.g. llm2) or clear model filter',
