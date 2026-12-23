@@ -63,6 +63,7 @@ export type EdgePlatform = 'mac' | 'win' | 'linux'
 
 /** Standard capability tags advertised by a node. Custom strings are allowed for domain extensions. */
 export type EdgeCapability =
+  | 'brain.llm'
   | 'exec.local'
   | 'exec.shell'
   | 'exec.sandbox'
@@ -104,6 +105,26 @@ export interface EdgeNodeMetrics {
   readonly targetRttMs?: Readonly<Record<string, number>>
 }
 
+/** One LLM model or alias advertised by a node's local brain. */
+export interface EdgeBrainModelDescriptor {
+  /** Logical model id or alias used for routing (e.g. `llm1`, `llm2`, `deepseek-v4-pro`). */
+  readonly id: string
+  /** Optional provider name on that node (e.g. `openai`, `anthropic`, `deepseek`). */
+  readonly provider?: string
+  /** Optional concrete upstream model name when `id` is a user-facing alias. */
+  readonly model?: string
+}
+
+/** Brain capability metadata advertised by a node over the network substrate. */
+export interface EdgeBrainCapability {
+  /** Whether this node currently serves LLM brain turns. */
+  readonly enabled: boolean
+  /** Higher priority wins under `auto` mode when online (e.g. JDC=100, Mac=50, Win=40). */
+  readonly priority: number
+  /** Models/aliases available on this node's brain. */
+  readonly models: readonly EdgeBrainModelDescriptor[]
+}
+
 /** Descriptor of one machine registered with the single hub. */
 export interface EdgeNodeDescriptor {
   /** Unique node identifier. */
@@ -116,6 +137,8 @@ export interface EdgeNodeDescriptor {
   readonly isLocal: boolean
   /** Capabilities currently offered by this node. */
   readonly capabilities: readonly EdgeCapability[]
+  /** Optional brain capability advertised by this node (priority and available models). */
+  readonly brain?: EdgeBrainCapability
   /** Whitelisted local filesystem directories this node exposes to peer read tools. */
   readonly allowedRoots?: readonly string[]
   /** Communication channels currently hosted on this node. */
@@ -443,12 +466,218 @@ export interface EdgeReadFileResult {
   readonly truncated: boolean
 }
 
+/** Persistent brain routing policy controlled by the user. */
+export type EdgeBrainPolicy =
+  | { readonly mode: 'auto' }
+  | {
+    readonly mode: 'pinned'
+    /** Optional pinned node selector (id, display name, `'local'`, or platform). */
+    readonly node?: string
+    /** Optional pinned model id or alias (e.g. `llm2`). */
+    readonly model?: string
+  }
+
+/** One-shot brain routing override applied only to the next turn. */
+export interface EdgeBrainOverride {
+  /** Optional target node selector for the next turn. */
+  readonly node?: string
+  /** Optional target model id or alias for the next turn. */
+  readonly model?: string
+}
+
+/** Who determined the brain node/model used for a turn. */
+export type EdgeBrainDecisionSource = 'user-once' | 'user-pinned' | 'model-match' | 'greedy-auto'
+
+/** One ranked candidate in a brain route decision. */
+export interface BrainRouteCandidate {
+  /** Selected node id. */
+  readonly nodeId: EdgeNodeId
+  /** Node display name. */
+  readonly nodeName: string
+  /** Node OS platform. */
+  readonly platform: EdgePlatform
+  /** Whether this candidate executes locally on the current machine. */
+  readonly isLocal: boolean
+  /** Advertised brain priority (higher is preferred). */
+  readonly priority: number
+  /** Resolved model id or alias to run on this node, if any. */
+  readonly model?: string
+  /** Observed RTT in milliseconds. */
+  readonly rttMs: number
+  /** Node load in `[0, 1]`. */
+  readonly load: number
+  /** Combined greedy score (higher is better). */
+  readonly score: number
+}
+
+/** Request to select the best online brain node for a turn. */
+export interface BrainRouteRequest {
+  /** Optional explicit node selector (`'local'`, node id, name, or platform). */
+  readonly preferredNode?: string
+  /** Optional required model id or alias (e.g. `llm2`). */
+  readonly model?: string
+}
+
+/** Result of brain route selection across local and peer nodes. */
+export interface BrainRouteDecision {
+  /** Best candidate, or undefined when no online brain satisfies the constraints. */
+  readonly selected?: BrainRouteCandidate
+  /** Ordered fallback candidates after `selected`. */
+  readonly fallbacks: readonly BrainRouteCandidate[]
+  /** Which rule produced this decision. */
+  readonly decidedBy: EdgeBrainDecisionSource
+  /** Short diagnostic reason when `selected` is undefined. */
+  readonly reason?: string
+}
+
+/** Lightweight conversation history entry carried across brain switches while memory layer is empty. */
+export interface BrainTurnHistoryItem {
+  /** Turn author role. */
+  readonly role: 'user' | 'assistant'
+  /** Plain text message content. */
+  readonly text: string
+}
+
+/** Request submitted by a presentation layer to the brain abstraction layer. */
+export interface BrainTurnRequest {
+  /** Current user prompt text. */
+  readonly prompt: string
+  /** Optional required model id or alias (e.g. `llm2`). */
+  readonly model?: string
+  /** Optional explicit target node selector. */
+  readonly preferredNode?: string
+  /** Optional recent conversation history to preserve continuity across failover switches. */
+  readonly history?: readonly BrainTurnHistoryItem[]
+  /** Optional streaming callback invoked as text chunks arrive from local or remote brain. */
+  readonly onDelta?: (delta: string) => void
+  /** Optional timeout in milliseconds for remote brain execution. */
+  readonly timeoutMs?: number
+}
+
+/** Structured result returned by the brain abstraction layer. */
+export interface BrainTurnResult {
+  /** Whether the turn completed successfully. */
+  readonly ok: boolean
+  /** Final assembled assistant text. */
+  readonly text: string
+  /** Node id that actually executed the turn. */
+  readonly usedNodeId?: EdgeNodeId
+  /** Display name of the node that executed the turn. */
+  readonly usedNodeName?: string
+  /** Model id or alias actually used, if reported. */
+  readonly usedModel?: string
+  /** Which routing rule selected the brain. */
+  readonly decidedBy: EdgeBrainDecisionSource
+  /** Total elapsed latency in milliseconds. */
+  readonly rttMs: number
+  /** Nodes that failed before succeeding or giving up (empty when primary succeeded). */
+  readonly failoversTried: readonly string[]
+  /** Diagnostic error message when `ok` is false. */
+  readonly error?: string
+}
+
+/** Local brain execution callback registered on a node (backed by `ctx.agents` or a test double). */
+export type EdgeBrainExecutor = (request: {
+  readonly prompt: string
+  readonly model?: string
+  readonly history?: readonly BrainTurnHistoryItem[]
+  readonly onDelta?: (delta: string) => void
+}) => Promise<{ readonly text: string; readonly model?: string }>
+
 /** Supported symmetric peer RPC methods executed between equal z-harness nodes. */
-export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile'
+export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'brain.runTurn'
+
+/** Options for invoking a remote peer RPC over the network substrate. */
+export interface EdgePeerRpcCallOptions {
+  /** Optional timeout in milliseconds. */
+  readonly timeoutMs?: number
+  /** Optional callback invoked for each streaming chunk emitted by the remote RPC. */
+  readonly onStream?: (delta: string) => void
+}
 
 /** Handler registered on the hub for dispatching an RPC call to a specific remote peer node. */
 export type EdgePeerRpcInvoker = (
   method: EdgeRpcMethod,
   params: Readonly<Record<string, unknown>>,
-  timeoutMs?: number,
+  options?: number | EdgePeerRpcCallOptions,
 ) => Promise<unknown>
+
+/** Transport mechanism backing one substrate link to a remote node. */
+export type EdgeLinkTransportKind = 'direct-ws' | 'relay-e2ee' | 'indirect-hop'
+
+/** Security level of a substrate link (used as a hard floor in link selection). */
+export type EdgeLinkSecurity =
+  | 'public-plaintext'
+  | 'lan-local'
+  | 'tailscale-encrypted'
+  | 'tls-wss'
+  | 'e2ee-relay'
+
+/** Traffic profile used to weight latency vs bandwidth during link selection. */
+export type EdgeTaskProfile = 'rpc' | 'stream' | 'bulk'
+
+/** Descriptor of one concrete substrate link reaching a remote node. */
+export interface EdgeLinkDescriptor {
+  /** Unique identifier of this link (e.g. `direct:mac-1`, `relay:jdc->win`, `hop:B->C`). */
+  readonly linkId: string
+  /** Remote node id reachable through this link. */
+  readonly targetNodeId: EdgeNodeId
+  /** Transport mechanism of this link. */
+  readonly transport: EdgeLinkTransportKind
+  /** Security level of this link. */
+  readonly security: EdgeLinkSecurity
+  /** Observed round-trip latency in milliseconds (EWMA-smoothed). */
+  readonly rttMs: number
+  /** Estimated available bandwidth in Mbps (higher is better for bulk transfers). */
+  readonly bandwidthMbps: number
+  /** Number of logical hops (1 = direct, 2 = single relay or 1 intermediate peer). */
+  readonly hops: number
+  /** Administrative priority (higher is preferred, e.g. self-hosted hub relay > commercial relay). */
+  readonly priority: number
+  /** Whether this link is currently connected and usable. */
+  readonly online: boolean
+  /** Intermediate peer node id when `transport === 'indirect-hop'`. */
+  readonly viaNodeId?: EdgeNodeId
+  /** Relay server URL when `transport === 'relay-e2ee'`. */
+  readonly relayUrl?: string
+}
+
+/** Configuration for one external or self-hosted relay endpoint used by the network substrate. */
+export interface EdgeRelayEndpointConfig {
+  /** WebSocket URL of the relay server (e.g. `wss://relay.example.com`). */
+  readonly url: string
+  /** Selection priority (higher wins, e.g. user self-hosted hub=100, commercial fallback=10). */
+  readonly priority: number
+  /** Optional human-readable label (e.g. `self-hosted-jdc`, `commercial-relay`). */
+  readonly label?: string
+}
+
+/** Options controlling substrate link selection for one operation. */
+export interface NetworkLinkSelectOptions {
+  /** Traffic profile determining latency vs bandwidth weights (defaults to `'rpc'`). */
+  readonly taskProfile?: EdgeTaskProfile
+  /** Minimum acceptable security level (defaults to `'lan-local'`, rejecting `'public-plaintext'`). */
+  readonly minSecurity?: EdgeLinkSecurity
+  /** Relative score improvement required before switching away from an active healthy link (defaults to `0.2`). */
+  readonly hysteresisRatio?: number
+}
+
+/** Scored candidate link returned by the network substrate router. */
+export interface NetworkLinkCandidate {
+  /** Underlying link descriptor. */
+  readonly link: EdgeLinkDescriptor
+  /** Computed composite quality score (higher is better). */
+  readonly score: number
+}
+
+/** Result of selecting the optimal substrate link to a remote node. */
+export interface NetworkLinkDecision {
+  /** Selected link candidate, or undefined when no link meets the security floor. */
+  readonly selected?: NetworkLinkCandidate
+  /** Remaining eligible candidates ordered by descending score. */
+  readonly fallbacks: readonly NetworkLinkCandidate[]
+  /** True when hysteresis kept the previously active link despite a small score lead by another link. */
+  readonly keptByHysteresis: boolean
+  /** Diagnostic reason when `selected` is undefined. */
+  readonly reason?: string
+}

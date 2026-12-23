@@ -6,7 +6,15 @@
  * @module @deepseek-ai/dsh-edge-hub
  */
 
-import type { EdgeCapability, EdgeChannelState, EdgePlatform, EdgeRpcMethod, InboundEvent } from './types.ts'
+import type {
+  EdgeBrainCapability,
+  EdgeBrainModelDescriptor,
+  EdgeCapability,
+  EdgeChannelState,
+  EdgePlatform,
+  EdgeRpcMethod,
+  InboundEvent,
+} from './types.ts'
 
 /** Protocol version negotiated in `hello` frames. */
 export const EDGE_PEER_PROTOCOL_VERSION = 1
@@ -20,6 +28,7 @@ export interface PeerHelloFrame {
   readonly name: string
   readonly platform: EdgePlatform
   readonly capabilities: readonly EdgeCapability[]
+  readonly brain?: EdgeBrainCapability
   readonly allowedRoots: readonly string[]
   readonly channels: readonly EdgeChannelState[]
 }
@@ -28,6 +37,43 @@ export interface PeerHelloFrame {
 export interface PeerHeartbeatFrame {
   readonly type: 'heartbeat'
   readonly sentAt: number
+}
+
+/** Echoed heartbeat response enabling real round-trip latency (RTT) measurement. */
+export interface PeerHeartbeatAckFrame {
+  readonly type: 'heartbeat/ack'
+  readonly sentAt: number
+}
+
+/** Summary of one reachable peer advertised during same-trust-group topology exchange. */
+export interface TopologyPeerEntry {
+  readonly nodeId: string
+  readonly name: string
+  readonly platform: EdgePlatform
+  readonly capabilities: readonly EdgeCapability[]
+  readonly brain?: EdgeBrainCapability
+  readonly allowedRoots: readonly string[]
+  readonly channels: readonly EdgeChannelState[]
+  /** Hop count from the announcer to this node (`1` = direct neighbor of the announcer). */
+  readonly hops: number
+  /** Observed RTT in milliseconds from the announcer to this node. */
+  readonly rttMs: number
+}
+
+/** Topology exchange frame advertising same-trust-group peers reachable through the sender. */
+export interface PeerTopologyAnnounceFrame {
+  readonly type: 'topology/announce'
+  readonly peers: readonly TopologyPeerEntry[]
+}
+
+/** Multi-hop forwarded frame (`A -> B -> C`) with TTL and visited-node loop protection. */
+export interface PeerRouteForwardFrame {
+  readonly type: 'route/forward'
+  readonly sourceNodeId: string
+  readonly targetNodeId: string
+  readonly ttl: number
+  readonly visited: readonly string[]
+  readonly inner: PeerRpcRequestFrame | PeerRpcStreamFrame | PeerRpcResponseFrame
 }
 
 /** Full-duplex RPC request frame from any peer to any connected peer. */
@@ -47,6 +93,13 @@ export interface PeerRpcResponseFrame {
   readonly error?: string
 }
 
+/** Streaming text delta frame emitted by a remote peer during a long-running RPC (e.g. `brain.runTurn`). */
+export interface PeerRpcStreamFrame {
+  readonly type: 'rpc/stream'
+  readonly requestId: string
+  readonly delta: string
+}
+
 /** Asynchronous event broadcast frame (e.g. cross-node inbound events and future memory sync). */
 export interface PeerSyncEventFrame {
   readonly type: 'sync/event'
@@ -57,9 +110,13 @@ export interface PeerSyncEventFrame {
 export type PeerFrame =
   | PeerHelloFrame
   | PeerHeartbeatFrame
+  | PeerHeartbeatAckFrame
   | PeerRpcRequestFrame
+  | PeerRpcStreamFrame
   | PeerRpcResponseFrame
   | PeerSyncEventFrame
+  | PeerTopologyAnnounceFrame
+  | PeerRouteForwardFrame
 
 /**
  * Parse and validate a raw UTF-8 JSON frame from a WebSocket peer.
@@ -88,6 +145,7 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
       ) {
         return undefined
       }
+      const parsedBrain = parseBrainCapability(rec.brain)
       return {
         type: 'hello',
         version: typeof rec.version === 'number' ? rec.version : 1,
@@ -96,16 +154,55 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
         name: rec.name,
         platform: rec.platform,
         capabilities: rec.capabilities.filter((c): c is EdgeCapability => typeof c === 'string'),
+        ...(parsedBrain === undefined ? {} : { brain: parsedBrain }),
         allowedRoots: rec.allowedRoots.filter((r): r is string => typeof r === 'string'),
         channels: Array.isArray(rec.channels) ? (rec.channels as EdgeChannelState[]) : [],
       }
     case 'heartbeat':
       if (typeof rec.sentAt !== 'number') return undefined
       return { type: 'heartbeat', sentAt: rec.sentAt }
+    case 'heartbeat/ack':
+      if (typeof rec.sentAt !== 'number') return undefined
+      return { type: 'heartbeat/ack', sentAt: rec.sentAt }
+    case 'topology/announce':
+      if (!Array.isArray(rec.peers)) return undefined
+      return {
+        type: 'topology/announce',
+        peers: rec.peers
+          .map(parseTopologyPeerEntry)
+          .filter((entry): entry is TopologyPeerEntry => entry !== undefined),
+      }
+    case 'route/forward': {
+      if (
+        typeof rec.sourceNodeId !== 'string'
+        || typeof rec.targetNodeId !== 'string'
+        || typeof rec.ttl !== 'number'
+        || !Array.isArray(rec.visited)
+        || typeof rec.inner !== 'object'
+        || rec.inner === null
+      ) {
+        return undefined
+      }
+      const inner = parsePeerFrame(JSON.stringify(rec.inner))
+      if (
+        inner === undefined
+        || (inner.type !== 'rpc/request' && inner.type !== 'rpc/stream' && inner.type !== 'rpc/response')
+      ) {
+        return undefined
+      }
+      return {
+        type: 'route/forward',
+        sourceNodeId: rec.sourceNodeId,
+        targetNodeId: rec.targetNodeId,
+        ttl: rec.ttl,
+        visited: rec.visited.filter((v): v is string => typeof v === 'string'),
+        inner,
+      }
+    }
     case 'rpc/request':
       if (
         typeof rec.requestId !== 'string'
-        || (rec.method !== 'fs.listDir' && rec.method !== 'fs.readFile')
+        || (rec.method !== 'fs.listDir' && rec.method !== 'fs.readFile' && rec.method !== 'brain.runTurn')
         || typeof rec.params !== 'object'
         || rec.params === null
       ) {
@@ -117,6 +214,9 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
         method: rec.method,
         params: rec.params as Record<string, unknown>,
       }
+    case 'rpc/stream':
+      if (typeof rec.requestId !== 'string' || typeof rec.delta !== 'string') return undefined
+      return { type: 'rpc/stream', requestId: rec.requestId, delta: rec.delta }
     case 'rpc/response':
       if (typeof rec.requestId !== 'string' || typeof rec.ok !== 'boolean') return undefined
       return {
@@ -131,5 +231,57 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
       return { type: 'sync/event', event: rec.event as InboundEvent }
     default:
       return undefined
+  }
+}
+
+function parseBrainCapability(raw: unknown): EdgeBrainCapability | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.enabled !== 'boolean' || typeof obj.priority !== 'number' || !Array.isArray(obj.models)) {
+    return undefined
+  }
+  const models: EdgeBrainModelDescriptor[] = []
+  for (const item of obj.models) {
+    if (typeof item !== 'object' || item === null) continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec.id !== 'string' || rec.id.trim() === '') continue
+    models.push({
+      id: rec.id,
+      ...(typeof rec.provider === 'string' ? { provider: rec.provider } : {}),
+      ...(typeof rec.model === 'string' ? { model: rec.model } : {}),
+    })
+  }
+  return {
+    enabled: obj.enabled,
+    priority: obj.priority,
+    models,
+  }
+}
+
+function parseTopologyPeerEntry(raw: unknown): TopologyPeerEntry | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const rec = raw as Record<string, unknown>
+  if (
+    typeof rec.nodeId !== 'string'
+    || typeof rec.name !== 'string'
+    || (rec.platform !== 'mac' && rec.platform !== 'win' && rec.platform !== 'linux')
+    || !Array.isArray(rec.capabilities)
+    || !Array.isArray(rec.allowedRoots)
+    || typeof rec.hops !== 'number'
+    || typeof rec.rttMs !== 'number'
+  ) {
+    return undefined
+  }
+  const parsedBrain = parseBrainCapability(rec.brain)
+  return {
+    nodeId: rec.nodeId,
+    name: rec.name,
+    platform: rec.platform,
+    capabilities: rec.capabilities.filter((c): c is EdgeCapability => typeof c === 'string'),
+    ...(parsedBrain === undefined ? {} : { brain: parsedBrain }),
+    allowedRoots: rec.allowedRoots.filter((r): r is string => typeof r === 'string'),
+    channels: Array.isArray(rec.channels) ? (rec.channels as EdgeChannelState[]) : [],
+    hops: rec.hops,
+    rttMs: rec.rttMs,
   }
 }

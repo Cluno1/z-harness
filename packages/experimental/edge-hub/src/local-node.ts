@@ -7,7 +7,13 @@
 
 import { hostname } from 'node:os'
 import type { EdgeHubService } from './service.ts'
-import { edgeNodeId, type EdgeCapability, type EdgeChannelState, type EdgePlatform } from './types.ts'
+import {
+  edgeNodeId,
+  type EdgeBrainCapability,
+  type EdgeCapability,
+  type EdgeChannelState,
+  type EdgePlatform,
+} from './types.ts'
 
 /** Options for registering the local machine as a node on {@link EdgeHubService}. */
 export interface LocalNodeOptions {
@@ -17,6 +23,8 @@ export interface LocalNodeOptions {
   readonly platform?: EdgePlatform
   /** Override advertised capabilities (defaults to local execution and direct network). */
   readonly capabilities?: readonly EdgeCapability[]
+  /** Optional local brain capability (enabled, priority, advertised models). */
+  readonly brain?: EdgeBrainCapability
   /** Whitelisted local directories exposed to peer filesystem read tools. */
   readonly allowedRoots?: readonly string[]
   /** Optional local channels already configured on this machine. */
@@ -49,12 +57,16 @@ export function registerLocalNode(hub: EdgeHubService, options: LocalNodeOptions
   if (allowedRoots.length > 0 && !capabilities.includes('fs.read')) {
     capabilities.push('fs.read')
   }
+  if (options.brain?.enabled && !capabilities.includes('brain.llm')) {
+    capabilities.push('brain.llm')
+  }
   return hub.registerNode({
     id: edgeNodeId('local'),
     name: host,
     platform,
     isLocal: true,
     capabilities,
+    ...(options.brain === undefined ? {} : { brain: options.brain }),
     ...(allowedRoots.length === 0 ? {} : { allowedRoots }),
     channels: options.channels ?? [],
     metrics: { rttMs: 0, load: 0 },

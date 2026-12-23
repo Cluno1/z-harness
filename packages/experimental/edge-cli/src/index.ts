@@ -10,20 +10,19 @@
  * @module @deepseek-ai/dsh-edge-cli
  */
 
-import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline/promises'
 import type { Readable, Writable } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
-import { installModelSelection, type AgentHandle } from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-agent-default-model'
-import { brandString } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import type {} from '@deepseek-ai/dsh-commands'
-import { edgeEgressId, emitMockInboundEvent, type EdgeChannelKind, type EdgeHubService } from '@deepseek-ai/dsh-edge-hub'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  edgeEgressId,
+  emitMockInboundEvent,
+  type BrainTurnHistoryItem,
+  type EdgeChannelKind,
+  type EdgeHubService,
+} from '@deepseek-ai/dsh-edge-hub'
 import z from '@deepseek-ai/schemastery'
 
 /** Cordis plugin name. */
@@ -55,13 +54,15 @@ export interface EdgeCliIo {
 /**
  * Interactive CLI presentation controller.
  * Processes slash commands directly against `ctx.edgeHub` (even without an LLM API key)
- * and forwards normal conversation lines to `ctx.agents` with live streaming output.
+ * and forwards normal conversation lines to the distributed brain abstraction layer (`hub.runBrainTurn`)
+ * with live streaming output and transparent failover visibility.
  */
 export class EdgeCliController {
   private readonly ctx: Context
   private readonly hub: EdgeHubService
   private readonly io: EdgeCliIo
-  private agentHandle: AgentHandle | undefined
+  private readonly recentHistory: BrainTurnHistoryItem[] = []
+  private readonly maxHistoryItems = 12
 
   constructor(ctx: Context, hub: EdgeHubService, io: EdgeCliIo) {
     this.ctx = ctx
@@ -90,6 +91,10 @@ export class EdgeCliController {
 
     if (line.startsWith('/net')) {
       return this.handleNetCommand(line.slice(4).trim())
+    }
+
+    if (line.startsWith('/brain')) {
+      return this.handleBrainCommand(line.slice(6).trim())
     }
 
     if (line.startsWith('/edge')) {
@@ -132,11 +137,103 @@ export class EdgeCliController {
       rl.close()
       disposeInbound()
       disposeNode()
-      if (this.agentHandle !== undefined) {
-        await this.agentHandle.dispose()
-        this.agentHandle = undefined
-      }
     }
+  }
+
+  private async handleBrainCommand(argText: string): Promise<'continue' | 'exit'> {
+    const parts = argText.split(/\s+/).filter(Boolean)
+    const action = parts[0] ?? 'list'
+
+    if (action === 'list') {
+      const policy = this.hub.getBrainPolicy()
+      const once = this.hub.getNextTurnBrainOverride()
+      const policyText = policy.mode === 'auto'
+        ? 'auto (greedy priority + failover)'
+        : `pinned (${[policy.node ? `node=${policy.node}` : '', policy.model ? `model=${policy.model}` : ''].filter(Boolean).join(', ')})`
+      const header = once !== undefined
+        ? `Brain mode: one-shot -> ${[once.node ? `node=${once.node}` : '', once.model ? `model=${once.model}` : ''].filter(Boolean).join(', ')} (fallback: ${policyText})`
+        : `Brain mode: ${policyText}`
+      this.writeLine(header)
+      const nodes = this.hub.listNodes().filter(n => n.brain?.enabled)
+      if (nodes.length === 0) {
+        this.writeLine('  (no brain nodes available)')
+        return 'continue'
+      }
+      for (const n of nodes) {
+        const models = n.brain?.models.map(m => m.id).join(', ') || 'default'
+        this.writeLine(
+          `  ${n.name} (${n.platform}, ${n.online ? 'online' : 'offline'}, priority=${n.brain?.priority ?? 0}, rtt=${n.metrics.rttMs}ms) models=[${models}]`,
+        )
+      }
+      return 'continue'
+    }
+
+    if (action === 'use') {
+      const target = parts[1]
+      if (!target) {
+        this.writeLine('Usage: /brain use <node|auto>')
+        return 'continue'
+      }
+      if (target === 'auto') {
+        this.hub.setBrainPolicy({ mode: 'auto' })
+        this.writeLine('Brain mode set to auto (greedy priority + failover).')
+        return 'continue'
+      }
+      const prev = this.hub.getBrainPolicy()
+      const model = prev.mode === 'pinned' ? prev.model : undefined
+      this.hub.setBrainPolicy({ mode: 'pinned', node: target, ...(model === undefined ? {} : { model }) })
+      this.writeLine(`Brain node pinned to ${target}.`)
+      return 'continue'
+    }
+
+    if (action === 'model') {
+      const target = parts[1]
+      if (!target) {
+        this.writeLine('Usage: /brain model <model|auto>')
+        return 'continue'
+      }
+      if (target === 'auto') {
+        const prev = this.hub.getBrainPolicy()
+        if (prev.mode === 'pinned' && prev.node !== undefined) {
+          this.hub.setBrainPolicy({ mode: 'pinned', node: prev.node })
+        } else {
+          this.hub.setBrainPolicy({ mode: 'auto' })
+        }
+        this.writeLine('Brain model filter cleared (auto).')
+        return 'continue'
+      }
+      const prev = this.hub.getBrainPolicy()
+      const node = prev.mode === 'pinned' ? prev.node : undefined
+      this.hub.setBrainPolicy({ mode: 'pinned', ...(node === undefined ? {} : { node }), model: target })
+      this.writeLine(`Brain model pinned to ${target}.`)
+      return 'continue'
+    }
+
+    if (action === 'once') {
+      const target = parts[1]
+      if (!target) {
+        this.writeLine('Usage: /brain once <node|model|clear> [prompt]')
+        return 'continue'
+      }
+      if (target === 'clear') {
+        this.hub.setNextTurnBrainOverride(undefined)
+        this.writeLine('Cleared one-shot brain override.')
+        return 'continue'
+      }
+      const isNode = this.hub.resolveTargetNode(target) !== undefined
+      this.hub.setNextTurnBrainOverride(isNode ? { node: target } : { model: target })
+      const inlinePrompt = parts.slice(2).join(' ').trim()
+      if (inlinePrompt !== '') {
+        this.writeLine(`One-shot brain set to ${isNode ? `node=${target}` : `model=${target}`}; running turn...`)
+        await this.runAgentTurn(inlinePrompt)
+      } else {
+        this.writeLine(`Next turn will force brain ${isNode ? `node=${target}` : `model=${target}`}.`)
+      }
+      return 'continue'
+    }
+
+    this.writeLine('Usage: /brain [list|use <node|auto>|model <model|auto>|once <node|model|clear> [prompt]]')
+    return 'continue'
   }
 
   private async handleNetCommand(argText: string): Promise<'continue' | 'exit'> {
@@ -216,7 +313,24 @@ export class EdgeCliController {
       return 'continue'
     }
 
-    this.writeLine('Usage: /net [list|refresh|probe <url>|use <egressId|auto>|once <egressId> [prompt]]')
+    if (action === 'links') {
+      const links = this.hub.listLinks()
+      if (links.length === 0) {
+        this.writeLine('No remote substrate links registered.')
+        return 'continue'
+      }
+      this.writeLine('Substrate links:')
+      for (const l of links) {
+        const active = this.hub.network.getActiveLinkId(l.targetNodeId) === l.linkId ? ' *active' : ''
+        const via = l.viaNodeId ? ` via=${l.viaNodeId}` : l.relayUrl ? ` relay=${l.relayUrl}` : ''
+        this.writeLine(
+          `  ${l.targetNodeId}  [${l.transport}/${l.security}]  rtt=${l.rttMs}ms hops=${l.hops} prio=${l.priority}${via}${active}`,
+        )
+      }
+      return 'continue'
+    }
+
+    this.writeLine('Usage: /net [list|links|refresh|probe <url>|use <egressId|auto>|once <egressId> [prompt]]')
     return 'continue'
   }
 
@@ -277,57 +391,36 @@ export class EdgeCliController {
   }
 
   private async runAgentTurn(promptText: string): Promise<void> {
-    const agents = this.ctx.get('agents')
-    const defaultModel = this.ctx.get('agentDefaultModel')
-    if (agents === undefined || defaultModel === undefined) {
-      this.writeLine('(LLM brain unavailable in this profile; slash commands /net, /edge, /mock still work.)')
+    let streamed = false
+    const result = await this.hub.runBrainTurn({
+      prompt: promptText,
+      history: this.recentHistory,
+      onDelta: (delta) => {
+        streamed = true
+        this.io.output.write(delta)
+      },
+    })
+
+    if (!result.ok) {
+      this.writeLine(`(Brain unavailable: ${result.error ?? 'unknown error'}; slash commands /brain, /net, /edge, /mock still work.)`)
       return
     }
 
-    if (this.agentHandle === undefined) {
-      const selection = defaultModel.currentSelection()
-      const sessionId = brandString<SessionId>(`edge-cli-${randomUUID()}`)
-      this.agentHandle = await agents.create({
-        sessionId,
-        meta: { cwd: process.cwd() },
-        agentOptions: { ...selection },
-        setup: (agentCtx) => {
-          installModelSelection(agentCtx)
-        },
-      })
+    if (streamed) {
+      this.io.output.write('\n')
+    } else if (result.text !== '') {
+      this.writeLine(result.text)
     }
 
-    const activeAgent = this.agentHandle.agent
-    let streamed = false
-    const disposeStream = this.ctx.on('agent/assistant-stream', ({ agent, frame }) => {
-      if (agent.session.id !== activeAgent.session.id) return
-      if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
-        streamed = true
-        this.io.output.write(frame.chunk.text)
-      }
-    })
-    let finalText = ''
-    const disposeEvents = this.ctx.on('session/event', (session, event) => {
-      if (session !== activeAgent.session) return
-      if (event.type === 'assistant/message') {
-        finalText = extractTextContent(event.data.message.content)
-      }
-    })
+    const modelTag = result.usedModel ? ` / ${result.usedModel}` : ''
+    const failoverTag = result.failoversTried.length > 0
+      ? ` (failover from ${result.failoversTried.join(', ')})`
+      : ''
+    this.writeLine(`[brain: ${result.usedNodeName ?? 'unknown'}${modelTag}${failoverTag}]`)
 
-    try {
-      activeAgent.followup(createUserMessage({
-        content: [{ type: 'text', text: promptText }],
-        source: { kind: 'user' },
-      }))
-      await activeAgent.whenIdle()
-      if (streamed) {
-        this.io.output.write('\n')
-      } else if (finalText !== '') {
-        this.writeLine(finalText)
-      }
-    } finally {
-      disposeStream()
-      disposeEvents()
+    this.recentHistory.push({ role: 'user', text: promptText }, { role: 'assistant', text: result.text })
+    if (this.recentHistory.length > this.maxHistoryItems) {
+      this.recentHistory.splice(0, this.recentHistory.length - this.maxHistoryItems)
     }
   }
 
@@ -338,16 +431,21 @@ export class EdgeCliController {
 
 const HELP_TEXT = [
   'Commands:',
-  '  /net list                      List auto-discovered local egresses and current mode',
-  '  /net refresh                   Re-scan local interfaces and proxy ports',
-  '  /net probe [url]               Measure real RTT across all egresses',
-  '  /net use <egressId|auto>       Pin an egress or return decision to brain (auto)',
-  '  /net once <egressId> [prompt]  Force one egress for the next action / inline prompt',
-  '  /edge nodes                    List registered Win/Mac/Linux nodes',
-  '  /edge events                   List recent aggregated inbound events',
-  '  /mock contacts                 List mock contacts',
+  '  /brain list                        List online brain nodes, priorities, and available models',
+  '  /brain use <node|auto>             Pin a brain node or restore greedy auto failover',
+  '  /brain model <model|auto>          Pin a model/alias (e.g. llm2) or clear model filter',
+  '  /brain once <node|model> [prompt]  Force one brain node/model for the next turn',
+  '  /net list                          List auto-discovered local egresses and current mode',
+  '  /net links                         List multi-path peer substrate links, RTT, hops, and security',
+  '  /net refresh                       Re-scan local interfaces and proxy ports',
+  '  /net probe [url]                   Measure real RTT across all egresses',
+  '  /net use <egressId|auto>           Pin an egress or return decision to brain (auto)',
+  '  /net once <egressId> [prompt]      Force one egress for the next action / inline prompt',
+  '  /edge nodes                        List registered Win/Mac/Linux nodes',
+  '  /edge events                       List recent aggregated inbound events',
+  '  /mock contacts                     List mock contacts',
   '  /mock inbound <kind> <from> <subject>  Simulate a cross-node inbound event',
-  '  /quit                          Exit the CLI session',
+  '  /quit                              Exit the CLI session',
 ].join('\n')
 
 /**

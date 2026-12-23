@@ -18,10 +18,22 @@
       "path": "../../util/brand"
     },
     {
+      "path": "../../core/agent"
+    },
+    {
+      "path": "../../core/agent-default-model"
+    },
+    {
+      "path": "../../core/session"
+    },
+    {
       "path": "../../core/tools"
     },
     {
       "path": "../../interaction/commands"
+    },
+    {
+      "path": "../../llm/llm"
     }
   ]
 }

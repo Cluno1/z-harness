@@ -7,11 +7,21 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import { selectBrainRoute } from './brain-router.ts'
 import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
 import { executeListDir, executeReadFile } from './fs-executor.ts'
+import { NetworkSubstrate } from './network-substrate.ts'
 import type {
+  BrainRouteDecision,
+  BrainRouteRequest,
+  BrainTurnHistoryItem,
+  BrainTurnRequest,
+  BrainTurnResult,
   ContactRoute,
+  EdgeBrainExecutor,
+  EdgeBrainOverride,
+  EdgeBrainPolicy,
   EdgeCapability,
   EdgeChannelAdapter,
   EdgeChannelKind,
@@ -22,6 +32,7 @@ import type {
   EdgeEgressProbeResult,
   EdgeFetchRequest,
   EdgeFetchResult,
+  EdgeLinkDescriptor,
   EdgeListDirResult,
   EdgeNodeDescriptor,
   EdgeNodeId,
@@ -70,6 +81,21 @@ declare module '@deepseek-ai/cordis' {
      * @param nextTurnOverride - optional one-shot egress override for the next turn.
      */
     'edge-hub/egress-policy-changed'(policy: EdgeEgressPolicy, nextTurnOverride?: EdgeEgressId): void
+
+    /**
+     * Emitted when the user changes the brain routing policy (`auto` vs `pinned`) or one-shot override.
+     * @mode emit
+     * @param policy - active persistent brain policy.
+     * @param nextTurnOverride - optional one-shot brain override for the next turn.
+     */
+    'edge-hub/brain-policy-changed'(policy: EdgeBrainPolicy, nextTurnOverride?: EdgeBrainOverride): void
+
+    /**
+     * Emitted after a brain turn settles (whether executed locally, routed to a peer, or failed over).
+     * @mode emit
+     * @param result - structured brain turn result including node, model, and failovers tried.
+     */
+    'edge-hub/brain-routed'(result: BrainTurnResult): void
   }
 }
 
@@ -105,14 +131,18 @@ const PLATFORM_BONUS_MS = 20
  * greedy routing decisions, channel adapters, and cross-node inbound event aggregation.
  */
 export class EdgeHubService extends Service {
+  /** Shared network substrate managing multi-path peer links, RTT, security floor, and hysteresis. */
+  readonly network: NetworkSubstrate = new NetworkSubstrate()
   private readonly nodes = new Map<EdgeNodeId, EdgeNodeDescriptor>()
-  private readonly peerRpcs = new Map<EdgeNodeId, EdgePeerRpcInvoker>()
   private readonly egresses = new Map<EdgeEgressId, EdgeEgressDescriptor>()
   private readonly contacts = new Map<string, ContactRoute>()
   private readonly channelAdapters = new Map<EdgeChannelKind, EdgeChannelAdapter>()
   private readonly recentEvents: InboundEvent[] = []
   private readonly now: () => number
   private readonly options: EdgeHubServiceOptions
+  private localBrainExecutor: EdgeBrainExecutor | undefined
+  private brainPolicy: EdgeBrainPolicy = { mode: 'auto' }
+  private nextTurnBrainOverride: EdgeBrainOverride | undefined
   private egressPolicy: EdgeEgressPolicy = { mode: 'auto' }
   private nextTurnEgressOverride: EdgeEgressId | undefined
 
@@ -199,18 +229,45 @@ export class EdgeHubService extends Service {
   }
 
   /**
-   * Register a full-duplex RPC invoker for a connected remote peer node.
+   * Register a full-duplex RPC invoker for a connected remote peer node as a default direct link.
    * @param nodeId - remote peer node id.
    * @param invoker - RPC dispatch callback owned by the transport layer.
    * @returns disposer that unregisters this invoker.
    */
   registerPeerRpc(nodeId: EdgeNodeId, invoker: EdgePeerRpcInvoker): () => void {
-    this.peerRpcs.set(nodeId, invoker)
-    return () => {
-      if (this.peerRpcs.get(nodeId) === invoker) {
-        this.peerRpcs.delete(nodeId)
-      }
-    }
+    return this.network.registerLink(
+      {
+        linkId: `direct:${nodeId}`,
+        targetNodeId: nodeId,
+        transport: 'direct-ws',
+        security: 'lan-local',
+        rttMs: 1,
+        bandwidthMbps: 100,
+        hops: 1,
+        priority: 50,
+        online: true,
+      },
+      invoker,
+    )
+  }
+
+  /**
+   * Register a substrate link with full transport, security, RTT, and hop metadata.
+   * @param descriptor - link descriptor.
+   * @param invoker - RPC dispatch callback for this link.
+   * @returns disposer that removes this link.
+   */
+  registerSubstrateLink(descriptor: EdgeLinkDescriptor, invoker: EdgePeerRpcInvoker): () => void {
+    return this.network.registerLink(descriptor, invoker)
+  }
+
+  /**
+   * List all substrate links known to this node, optionally filtered by target node id.
+   * @param targetNodeId - optional target node id filter.
+   * @returns ordered substrate link descriptors.
+   */
+  listLinks(targetNodeId?: EdgeNodeId): readonly EdgeLinkDescriptor[] {
+    return this.network.listLinks(targetNodeId)
   }
 
   /**
@@ -255,14 +312,15 @@ export class EdgeHubService extends Service {
         ...(request.maxEntries === undefined ? {} : { maxEntries: request.maxEntries }),
       })
     }
-    const rpc = this.peerRpcs.get(target.id)
-    if (rpc === undefined) {
-      throw new Error(`Node "${target.name}" (${target.id}) has no active peer RPC channel`)
-    }
-    const raw = await rpc('fs.listDir', {
-      path: request.path,
-      ...(request.maxEntries === undefined ? {} : { maxEntries: request.maxEntries }),
-    })
+    const raw = await this.network.callPeer(
+      target.id,
+      'fs.listDir',
+      {
+        path: request.path,
+        ...(request.maxEntries === undefined ? {} : { maxEntries: request.maxEntries }),
+      },
+      { taskProfile: 'rpc' },
+    )
     return raw as EdgeListDirResult
   }
 
@@ -289,15 +347,200 @@ export class EdgeHubService extends Service {
         ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
       })
     }
-    const rpc = this.peerRpcs.get(target.id)
-    if (rpc === undefined) {
-      throw new Error(`Node "${target.name}" (${target.id}) has no active peer RPC channel`)
-    }
-    const raw = await rpc('fs.readFile', {
-      path: request.path,
-      ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
-    })
+    const raw = await this.network.callPeer(
+      target.id,
+      'fs.readFile',
+      {
+        path: request.path,
+        ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
+      },
+      { taskProfile: 'bulk' },
+    )
     return raw as EdgeReadFileResult
+  }
+
+  /**
+   * Register the local brain executor invoked when a turn routes to this machine
+   * (either locally from the presentation layer or via inbound `brain.runTurn` peer RPC).
+   * @param executor - local brain execution callback.
+   * @returns disposer that unregisters this executor.
+   */
+  registerLocalBrainExecutor(executor: EdgeBrainExecutor): () => void {
+    this.localBrainExecutor = executor
+    return () => {
+      if (this.localBrainExecutor === executor) {
+        this.localBrainExecutor = undefined
+      }
+    }
+  }
+
+  /**
+   * Read the active persistent brain routing policy (`auto` or `pinned`).
+   * @returns current brain policy.
+   */
+  getBrainPolicy(): EdgeBrainPolicy {
+    return this.brainPolicy
+  }
+
+  /**
+   * Set the persistent user brain routing policy (`auto` or pinned to a node/model).
+   * @param policy - new brain routing policy.
+   */
+  setBrainPolicy(policy: EdgeBrainPolicy): void {
+    this.brainPolicy = policy
+    this.ctx.emit('edge-hub/brain-policy-changed', this.brainPolicy, this.nextTurnBrainOverride)
+  }
+
+  /**
+   * Set or clear a one-shot brain routing override for the next turn only.
+   * @param override - target node/model override, or undefined to clear.
+   */
+  setNextTurnBrainOverride(override: EdgeBrainOverride | undefined): void {
+    this.nextTurnBrainOverride = override
+    this.ctx.emit('edge-hub/brain-policy-changed', this.brainPolicy, this.nextTurnBrainOverride)
+  }
+
+  /**
+   * Peek at the pending one-shot brain override without consuming it.
+   * @returns pending one-shot override, if any.
+   */
+  getNextTurnBrainOverride(): EdgeBrainOverride | undefined {
+    return this.nextTurnBrainOverride
+  }
+
+  /**
+   * Select the best online brain node and ordered fallbacks across local and remote nodes.
+   * @param request - optional per-turn node or model hint.
+   * @returns brain route decision with candidate ranking and provenance.
+   */
+  selectBrainRoute(request: BrainRouteRequest = {}): BrainRouteDecision {
+    return selectBrainRoute(this.listNodes(), request, this.brainPolicy, this.nextTurnBrainOverride)
+  }
+
+  /**
+   * Execute a brain turn directly on this machine's registered local brain executor.
+   * Used both by local turns and by inbound `brain.runTurn` RPC calls from peer nodes.
+   * @param request - prompt, optional model id/alias, optional history, and optional streaming callback.
+   * @returns assistant text and resolved model id.
+   */
+  async executeLocalBrainTurn(request: {
+    readonly prompt: string
+    readonly model?: string
+    readonly history?: readonly BrainTurnHistoryItem[]
+    readonly onDelta?: (delta: string) => void
+  }): Promise<{ readonly text: string; readonly model?: string }> {
+    if (this.localBrainExecutor === undefined) {
+      throw new Error('Local brain executor is not registered on this node')
+    }
+    return this.localBrainExecutor(request)
+  }
+
+  /**
+   * Execute a user turn through the distributed brain abstraction layer.
+   * Routes across local and peer nodes by precedence (`user-once` > `user-pinned` > `model-match` > `greedy-auto`).
+   * Under `auto` and `model-match`, automatically fails over to the next online candidate when a node errors;
+   * under `user-once` and `user-pinned`, errors surface directly without silent fallback.
+   * @param request - user prompt, optional model/node constraints, optional history, and streaming callback.
+   * @returns structured brain turn result including which node/model ran and any failovers tried.
+   */
+  async runBrainTurn(request: BrainTurnRequest): Promise<BrainTurnResult> {
+    const startedAt = this.now()
+    const pendingOnce = this.nextTurnBrainOverride
+    const decision = selectBrainRoute(
+      this.listNodes(),
+      {
+        ...(request.preferredNode === undefined ? {} : { preferredNode: request.preferredNode }),
+        ...(request.model === undefined ? {} : { model: request.model }),
+      },
+      this.brainPolicy,
+      pendingOnce,
+    )
+
+    if (pendingOnce !== undefined && decision.decidedBy === 'user-once') {
+      this.nextTurnBrainOverride = undefined
+      this.ctx.emit('edge-hub/brain-policy-changed', this.brainPolicy, undefined)
+    }
+
+    const candidates = decision.selected === undefined ? [] : [decision.selected, ...decision.fallbacks]
+    if (candidates.length === 0) {
+      const result: BrainTurnResult = {
+        ok: false,
+        text: '',
+        decidedBy: decision.decidedBy,
+        rttMs: Math.max(0, this.now() - startedAt),
+        failoversTried: [],
+        error: decision.reason ?? 'No online brain node is available',
+      }
+      this.ctx.emit('edge-hub/brain-routed', result)
+      return result
+    }
+
+    const failoversTried: string[] = []
+    let lastError = 'Brain execution failed'
+
+    for (const candidate of candidates) {
+      try {
+        let outcome: { readonly text: string; readonly model?: string }
+        if (candidate.isLocal) {
+          outcome = await this.executeLocalBrainTurn({
+            prompt: request.prompt,
+            ...(candidate.model === undefined ? {} : { model: candidate.model }),
+            ...(request.history === undefined ? {} : { history: request.history }),
+            ...(request.onDelta === undefined ? {} : { onDelta: request.onDelta }),
+          })
+        } else {
+          const raw = await this.network.callPeer(
+            candidate.nodeId,
+            'brain.runTurn',
+            {
+              prompt: request.prompt,
+              ...(candidate.model === undefined ? {} : { model: candidate.model }),
+              ...(request.history === undefined ? {} : { history: request.history }),
+            },
+            {
+              taskProfile: 'stream',
+              ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+              ...(request.onDelta === undefined ? {} : { onStream: request.onDelta }),
+            },
+          )
+          outcome = parseBrainRpcResult(raw)
+        }
+
+        const usedModel = outcome.model ?? candidate.model
+        const result: BrainTurnResult = {
+          ok: true,
+          text: outcome.text,
+          usedNodeId: candidate.nodeId,
+          usedNodeName: candidate.nodeName,
+          ...(usedModel === undefined ? {} : { usedModel }),
+          decidedBy: decision.decidedBy,
+          rttMs: Math.max(0, this.now() - startedAt),
+          failoversTried,
+        }
+        this.ctx.emit('edge-hub/brain-routed', result)
+        return result
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err.message : String(err)
+        failoversTried.push(candidate.nodeName)
+        // User-pinned or one-shot brain targets never silently fail over.
+        if (decision.decidedBy === 'user-once' || decision.decidedBy === 'user-pinned') {
+          break
+        }
+      }
+    }
+
+    const primary = candidates[0]
+    const result: BrainTurnResult = {
+      ok: false,
+      text: '',
+      ...(primary === undefined ? {} : { usedNodeId: primary.nodeId, usedNodeName: primary.nodeName }),
+      decidedBy: decision.decidedBy,
+      rttMs: Math.max(0, this.now() - startedAt),
+      failoversTried,
+      error: lastError,
+    }
+    this.ctx.emit('edge-hub/brain-routed', result)
+    return result
   }
 
   /**
@@ -761,4 +1004,18 @@ function computeUrgencyBonus(kind: EdgeChannelKind, urgency: MessageRouteRequest
   if (urgency === undefined) return 0
   if (urgency === 'formal') return kind === 'email' ? 15 : 0
   return kind === 'qq' || kind === 'lark' ? 15 : 0
+}
+
+function parseBrainRpcResult(raw: unknown): { readonly text: string; readonly model?: string } {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('Malformed remote brain.runTurn response')
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.text !== 'string') {
+    throw new Error('Remote brain.runTurn response missing text field')
+  }
+  return {
+    text: rec.text,
+    ...(typeof rec.model === 'string' ? { model: rec.model } : {}),
+  }
 }

@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_PROXY_SCAN_PORTS } from './egress-discovery.ts'
+import { createLocalAgentBrainExecutor } from './local-brain.ts'
 import { registerLocalNode } from './local-node.ts'
 import { defaultMockLocalChannels, emitMockInboundEvent, registerMockMessaging } from './mock-messaging.ts'
 import { EdgePeerMesh } from './peer-mesh.ts'
@@ -26,11 +27,27 @@ import {
   createSelectNetworkRouteTool,
   createSendMessageTool,
 } from './tools.ts'
-import { edgeEgressId, type EdgeChannelKind, type EdgeRiskLevel } from './types.ts'
+import {
+  edgeEgressId,
+  type EdgeBrainCapability,
+  type EdgeBrainModelDescriptor,
+  type EdgeChannelKind,
+  type EdgeRelayEndpointConfig,
+  type EdgeRiskLevel,
+} from './types.ts'
 
+export { findMatchingModel, selectBrainRoute } from './brain-router.ts'
+export {
+  decryptPeerPayload,
+  deriveGroupAesKey,
+  deriveRelayRoomId,
+  encryptPeerPayload,
+  type EncryptedEnvelope,
+} from './crypto-e2ee.ts'
 export { DEFAULT_PROXY_SCAN_PORTS, discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 export { DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, executeFetchViaEgress, probeEgress } from './egress-executor.ts'
 export { DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_READ_BYTES, executeListDir, executeReadFile, resolveAllowedPath } from './fs-executor.ts'
+export { createLocalAgentBrainExecutor } from './local-brain.ts'
 export { detectEdgePlatform, registerLocalNode, type LocalNodeOptions } from './local-node.ts'
 export {
   defaultMockLocalChannels,
@@ -39,8 +56,31 @@ export {
   registerMockMessaging,
   type MockSentMessage,
 } from './mock-messaging.ts'
+export {
+  DEFAULT_HYSTERESIS_RATIO,
+  inferWsLinkSecurity,
+  scoreSubstrateLink,
+  selectSubstrateLink,
+} from './network-router.ts'
+export { NetworkSubstrate, type NetworkSubstrateOptions } from './network-substrate.ts'
 export { EdgePeerMesh, type EdgePeerMeshOptions } from './peer-mesh.ts'
-export { EDGE_PEER_PROTOCOL_VERSION, parsePeerFrame, type PeerFrame, type PeerHelloFrame } from './protocol.ts'
+export {
+  EDGE_PEER_PROTOCOL_VERSION,
+  parsePeerFrame,
+  type PeerFrame,
+  type PeerHeartbeatAckFrame,
+  type PeerHelloFrame,
+  type PeerRouteForwardFrame,
+  type PeerRpcStreamFrame,
+  type PeerTopologyAnnounceFrame,
+  type TopologyPeerEntry,
+} from './protocol.ts'
+export {
+  EdgeRelayServer,
+  parseRelayWireFrame,
+  type EdgeRelayServerOptions,
+  type RelayWireFrame,
+} from './relay-server.ts'
 export { EdgeHubService, type EdgeHubServiceOptions } from './service.ts'
 export {
   createFetchViaEgressTool,
@@ -58,8 +98,20 @@ export {
   edgeEgressId,
   edgeEventId,
   edgeNodeId,
+  type BrainRouteCandidate,
+  type BrainRouteDecision,
+  type BrainRouteRequest,
+  type BrainTurnHistoryItem,
+  type BrainTurnRequest,
+  type BrainTurnResult,
   type ContactChannelEndpoint,
   type ContactRoute,
+  type EdgeBrainCapability,
+  type EdgeBrainDecisionSource,
+  type EdgeBrainExecutor,
+  type EdgeBrainModelDescriptor,
+  type EdgeBrainOverride,
+  type EdgeBrainPolicy,
   type EdgeCapability,
   type EdgeChannelAdapter,
   type EdgeChannelId,
@@ -76,23 +128,32 @@ export {
   type EdgeEventId,
   type EdgeFetchRequest,
   type EdgeFetchResult,
+  type EdgeLinkDescriptor,
+  type EdgeLinkSecurity,
+  type EdgeLinkTransportKind,
   type EdgeListDirResult,
   type EdgeNodeDescriptor,
   type EdgeNodeId,
   type EdgeNodeMetrics,
   type EdgeNodeSnapshot,
   type EdgeNodeTransport,
+  type EdgePeerRpcCallOptions,
   type EdgePeerRpcInvoker,
   type EdgePlatform,
   type EdgeReadFileResult,
+  type EdgeRelayEndpointConfig,
   type EdgeRiskLevel,
   type EdgeRpcMethod,
   type EdgeSendMessageRequest,
   type EdgeSendMessageResult,
+  type EdgeTaskProfile,
   type InboundEvent,
   type MessageRouteCandidate,
   type MessageRouteDecision,
   type MessageRouteRequest,
+  type NetworkLinkCandidate,
+  type NetworkLinkDecision,
+  type NetworkLinkSelectOptions,
   type NetworkRouteCandidate,
   type NetworkRouteDecision,
   type NetworkRouteRequest,
@@ -129,6 +190,16 @@ export interface Config {
   peerTokenEnv: string
   /** Outbound peer WebSocket URLs to connect to symmetrically (e.g. `ws://100.64.0.3:3099`). */
   peers: string[]
+  /** Zero-trust E2EE blind relay endpoints (e.g. user self-hosted hub priority=100, commercial fallback priority=10). */
+  relays: EdgeRelayEndpointConfig[]
+  /** Maximum hop count for same-trust-group multi-hop topology forwarding. */
+  maxHops: number
+  /** Whether this node advertises and serves a local LLM brain over the network substrate. */
+  brainEnabled: boolean
+  /** Brain selection priority under `auto` mode (higher wins, e.g. JDC=100, Mac=50, Win=40). */
+  brainPriority: number
+  /** Models or aliases advertised by this node's brain (e.g. `['llm1']` or `[{ id: 'llm2', provider: 'openai', model: 'gpt-4.1' }]`). */
+  brainModels: Array<string | EdgeBrainModelDescriptor>
 }
 
 /** Loader configuration schema and defaults. */
@@ -146,6 +217,26 @@ export const Config: z<Partial<Config>, Config> = z.object({
   peerListenHost: z.string().default('0.0.0.0'),
   peerTokenEnv: z.string().default('EDGE_HUB_TOKEN'),
   peers: z.array(z.string()).default([]),
+  relays: z.array(
+    z.object({
+      url: z.string(),
+      priority: z.number().default(10),
+      label: z.string().required(false),
+    }),
+  ).default([]),
+  maxHops: z.number().min(1).max(6).default(3),
+  brainEnabled: z.boolean().default(true),
+  brainPriority: z.number().default(50),
+  brainModels: z.array(
+    z.union([
+      z.string(),
+      z.object({
+        id: z.string(),
+        provider: z.string().required(false),
+        model: z.string().required(false),
+      }),
+    ]),
+  ).default([]),
 })
 
 /**
@@ -161,13 +252,40 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     maxRecentEvents: config.maxRecentEvents,
   })
 
+  const configuredBrainModels: EdgeBrainModelDescriptor[] = config.brainModels
+    .map((entry): EdgeBrainModelDescriptor | undefined => {
+      if (typeof entry === 'string') {
+        const trimmed = entry.trim()
+        return trimmed === '' ? undefined : { id: trimmed }
+      }
+      const trimmed = entry.id.trim()
+      if (trimmed === '') return undefined
+      return {
+        id: trimmed,
+        ...(entry.provider === undefined ? {} : { provider: entry.provider }),
+        ...(entry.model === undefined ? {} : { model: entry.model }),
+      }
+    })
+    .filter((m): m is EdgeBrainModelDescriptor => m !== undefined)
+
+  const localBrain: EdgeBrainCapability = {
+    enabled: config.brainEnabled,
+    priority: config.brainPriority,
+    models: configuredBrainModels,
+  }
+
   if (config.registerLocalNode) {
     const localOptions = {
       ...(config.localNodeName.trim() === '' ? {} : { name: config.localNodeName }),
+      brain: localBrain,
       ...(config.allowedRoots.length === 0 ? {} : { allowedRoots: config.allowedRoots }),
       ...(config.enableMockMessaging ? { channels: defaultMockLocalChannels() } : {}),
     }
     ctx.effect(() => registerLocalNode(hub, localOptions))
+  }
+
+  if (config.brainEnabled) {
+    ctx.effect(() => hub.registerLocalBrainExecutor(createLocalAgentBrainExecutor(ctx, configuredBrainModels)))
   }
 
   if (config.enableMockMessaging) {
@@ -178,12 +296,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     await hub.refreshLocalEgresses({ scanPorts: config.proxyScanPorts })
   }
 
-  if (config.peerListenPort > 0 || config.peers.length > 0) {
+  if (config.peerListenPort > 0 || config.peers.length > 0 || config.relays.length > 0) {
     const token = process.env[config.peerTokenEnv]?.trim() ?? ''
     const mesh = new EdgePeerMesh(hub, {
       token,
       ...(config.peerListenPort > 0 ? { listenPort: config.peerListenPort, listenHost: config.peerListenHost } : {}),
       peers: config.peers,
+      relays: config.relays,
+      maxHops: config.maxHops,
     })
     await mesh.start()
     ctx.effect(() => () => {
@@ -295,7 +415,20 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           return { kind: 'success', text }
         }
 
-        return { kind: 'error', text: 'Usage: /net [list|refresh|probe <url>|use <egressId|auto>|once <egressId>]' }
+        if (action === 'links') {
+          const links = hub.listLinks()
+          if (links.length === 0) {
+            return { kind: 'success', text: 'No remote substrate links registered.' }
+          }
+          const lines = links.map((l) => {
+            const active = hub.network.getActiveLinkId(l.targetNodeId) === l.linkId ? ' *active' : ''
+            const via = l.viaNodeId ? ` via=${l.viaNodeId}` : l.relayUrl ? ` relay=${l.relayUrl}` : ''
+            return `  ${l.targetNodeId}  [${l.transport}/${l.security}]  rtt=${l.rttMs}ms hops=${l.hops} prio=${l.priority}${via}${active}`
+          })
+          return { kind: 'success', text: ['Substrate links:', ...lines].join('\n') }
+        }
+
+        return { kind: 'error', text: 'Usage: /net [list|links|refresh|probe <url>|use <egressId|auto>|once <egressId>]' }
       },
     }))
 
@@ -324,6 +457,77 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           return { kind: 'success', text: `Emitted mock inbound event ${evt.id}: [${evt.channelKind}] ${evt.from} — ${evt.subject}` }
         }
         return { kind: 'error', text: 'Usage: /mock [contacts | inbound <email|qq|lark|webhook> <from> <subject>]' }
+      },
+    }))
+
+    cmdCtx.effect(() => cmdCtx.commands.register({
+      name: 'brain',
+      description: 'Inspect available brain nodes/models, pin a brain node or model, or set a one-shot override.',
+      handler: (invocation) => {
+        const parts = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
+        const action = parts[0] ?? 'list'
+
+        if (action === 'list') {
+          const policy = hub.getBrainPolicy()
+          const once = hub.getNextTurnBrainOverride()
+          const nodes = hub.listNodes().filter(n => n.brain?.enabled)
+          const policyText = policy.mode === 'auto'
+            ? 'auto (greedy priority + failover)'
+            : `pinned (${[policy.node ? `node=${policy.node}` : '', policy.model ? `model=${policy.model}` : ''].filter(Boolean).join(', ')})`
+          const header = once !== undefined
+            ? `Brain mode: one-shot -> ${[once.node ? `node=${once.node}` : '', once.model ? `model=${once.model}` : ''].filter(Boolean).join(', ')} (fallback: ${policyText})`
+            : `Brain mode: ${policyText}`
+          const lines = nodes.map((n) => {
+            const models = n.brain?.models.map(m => m.id).join(', ') || 'default'
+            return `  ${n.name} (${n.platform}, ${n.online ? 'online' : 'offline'}, priority=${n.brain?.priority ?? 0}, rtt=${n.metrics.rttMs}ms) models=[${models}]`
+          })
+          return { kind: 'success', text: [header, ...(lines.length === 0 ? ['  (no brain nodes online)'] : lines)].join('\n') }
+        }
+
+        if (action === 'use') {
+          const target = parts[1]
+          if (!target) return { kind: 'error', text: 'Usage: /brain use <node|auto>' }
+          if (target === 'auto') {
+            hub.setBrainPolicy({ mode: 'auto' })
+            return { kind: 'success', text: 'Brain policy set to auto (greedy priority + failover).' }
+          }
+          const prev = hub.getBrainPolicy()
+          const model = prev.mode === 'pinned' ? prev.model : undefined
+          hub.setBrainPolicy({ mode: 'pinned', node: target, ...(model === undefined ? {} : { model }) })
+          return { kind: 'success', text: `Brain node pinned to ${target}.` }
+        }
+
+        if (action === 'model') {
+          const target = parts[1]
+          if (!target) return { kind: 'error', text: 'Usage: /brain model <model|auto>' }
+          if (target === 'auto') {
+            const prev = hub.getBrainPolicy()
+            if (prev.mode === 'pinned' && prev.node !== undefined) {
+              hub.setBrainPolicy({ mode: 'pinned', node: prev.node })
+            } else {
+              hub.setBrainPolicy({ mode: 'auto' })
+            }
+            return { kind: 'success', text: 'Brain model filter cleared (auto).' }
+          }
+          const prev = hub.getBrainPolicy()
+          const node = prev.mode === 'pinned' ? prev.node : undefined
+          hub.setBrainPolicy({ mode: 'pinned', ...(node === undefined ? {} : { node }), model: target })
+          return { kind: 'success', text: `Brain model pinned to ${target}.` }
+        }
+
+        if (action === 'once') {
+          const target = parts[1]
+          if (!target) return { kind: 'error', text: 'Usage: /brain once <node|model|clear>' }
+          if (target === 'clear') {
+            hub.setNextTurnBrainOverride(undefined)
+            return { kind: 'success', text: 'Cleared one-shot brain override.' }
+          }
+          const isNode = hub.resolveTargetNode(target) !== undefined
+          hub.setNextTurnBrainOverride(isNode ? { node: target } : { model: target })
+          return { kind: 'success', text: `Next turn will force brain ${isNode ? `node=${target}` : `model=${target}`}.` }
+        }
+
+        return { kind: 'error', text: 'Usage: /brain [list|use <node|auto>|model <model|auto>|once <node|model|clear>]' }
       },
     }))
   })

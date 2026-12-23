@@ -12,8 +12,16 @@ describe('@deepseek-ai/dsh-edge-cli', () => {
       proxyScanPorts: [],
       autoDiscoverEgresses: true,
       enableMockMessaging: true,
+      brainEnabled: true,
+      brainPriority: 50,
+      brainModels: ['mac-llm'],
     })
     await fiber
+
+    ctx.edgeHub.registerLocalBrainExecutor(async ({ prompt, model, onDelta }) => {
+      onDelta?.(`Echo(${model ?? 'default'}): ${prompt}`)
+      return { text: `Echo(${model ?? 'default'}): ${prompt}`, model: model ?? 'mac-llm' }
+    })
 
     const input = new PassThrough()
     const output = new PassThrough()
@@ -23,6 +31,10 @@ describe('@deepseek-ai/dsh-edge-cli', () => {
     const controller = new EdgeCliController(ctx, ctx.edgeHub, { input, output })
     const loopPromise = controller.runLoop('edge> ')
 
+    input.write('/brain list\n')
+    input.write('/brain model mac-llm\n')
+    input.write('hello brain\n')
+    input.write('/brain model auto\n')
     input.write('/net list\n')
     input.write('/net use local:direct\n')
     input.write('/net use auto\n')
@@ -35,6 +47,12 @@ describe('@deepseek-ai/dsh-edge-cli', () => {
     await loopPromise
     const transcript = chunks.join('')
 
+    expect(transcript).toContain('Brain mode: auto (greedy priority + failover)')
+    expect(transcript).toContain('models=[mac-llm]')
+    expect(transcript).toContain('Brain model pinned to mac-llm.')
+    expect(transcript).toContain('Echo(mac-llm): hello brain')
+    expect(transcript).toContain('[brain: test-mac / mac-llm]')
+    expect(transcript).toContain('Brain model filter cleared (auto).')
     expect(transcript).toContain('Egress mode: auto (brain decides)')
     expect(transcript).toContain('local:direct')
     expect(transcript).toContain('Egress mode pinned to local:direct.')
