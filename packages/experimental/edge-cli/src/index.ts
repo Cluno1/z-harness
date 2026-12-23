@@ -117,6 +117,11 @@ export class EdgeCliController {
       return 'continue'
     }
 
+    if (line === '/gate' || line.startsWith('/gate ')) {
+      this.handleGateCommand(line.slice(5).trim())
+      return 'continue'
+    }
+
     await this.runAgentTurn(line)
     return 'continue'
   }
@@ -432,6 +437,32 @@ export class EdgeCliController {
     }
   }
 
+  private handleGateCommand(argText: string): void {
+    const parts = argText.split(/\s+/).filter(Boolean)
+    const action = parts[0] ?? 'status'
+
+    if (action === 'status' || action === 'show') {
+      const p = this.hub.executionGateway.getPolicy()
+      this.writeLine(`Execution Gateway: mode=${p.mode}, dangerGuard=${p.dangerGuard ? 'on' : 'off'}`)
+      this.writeLine(`  allowList: [${p.allowList.join(', ')}]`)
+      this.writeLine(`  denyList:  [${p.denyList.join(', ')}]`)
+      return
+    }
+
+    if (action === 'mode') {
+      const nextMode = parts[1]
+      if (nextMode !== 'ask-always' && nextMode !== 'allow-list' && nextMode !== 'full-allow') {
+        this.writeLine('Usage: /gate mode <ask-always|allow-list|full-allow>')
+        return
+      }
+      this.hub.executionGateway.setMode(nextMode)
+      this.writeLine(`Execution Gateway mode set to ${nextMode} (dangerGuard remains ${this.hub.executionGateway.getPolicy().dangerGuard ? 'on' : 'off'}).`)
+      return
+    }
+
+    this.writeLine('Usage: /gate [status | mode <ask-always|allow-list|full-allow>]')
+  }
+
   private async runAgentTurn(promptText: string): Promise<void> {
     let streamed = false
     const result = await this.hub.runBrainTurn({
@@ -489,6 +520,7 @@ const HELP_TEXT = [
   '  /mock inbound <kind> <from> <subject>  Simulate a cross-node inbound event',
   '  /ls [vpath]                        List unified virtual filesystem (/, /sys, /win/Desktop, ...)',
   '  /cat <vpath>                       Read a file or virtual state node (/sys/brains, /win/Desktop/...)',
+  '  /gate [status|mode <tier>]         Inspect or switch local Execution Gateway (ask-always|allow-list|full-allow)',
   '  /quit                              Exit the CLI session',
 ].join('\n')
 

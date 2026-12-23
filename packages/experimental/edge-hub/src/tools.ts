@@ -837,3 +837,62 @@ export function createVfsExecTool(hub: EdgeHubService): ToolDefinition {
     },
   })
 }
+
+/**
+ * Create the unified `edge_vfs_write` tool that writes or appends UTF-8 text to a file
+ * inside a mounted virtual root on any online machine, gated by that machine's local ExecutionGateway.
+ * @param hub - target {@link EdgeHubService}.
+ * @returns model-facing tool definition.
+ */
+export function createVfsWriteTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_vfs_write',
+    description:
+      'Write or append UTF-8 text to a file inside a mounted virtual path (e.g. `/win/Desktop/notes.txt`), subject to the target machine\'s local Execution Gateway policy, danger guard, and allowedRoots boundary.',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      path: {
+        type: 'string',
+        required: true,
+        description: 'Unified virtual file path inside a mounted root (e.g. `/win/Desktop/output.md`).',
+      },
+      content: {
+        type: 'string',
+        required: true,
+        description: 'UTF-8 text content to write.',
+      },
+      append: {
+        type: 'boolean',
+        description: 'Append to the file instead of overwriting (default false).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          vpath: { type: 'string', required: true },
+          nodeName: { type: 'string', required: true },
+          bytesWritten: { type: 'number', required: true },
+        },
+      },
+      render: (_args, out) => [{
+        type: 'text',
+        text: `[${out.nodeName}] wrote ${out.bytesWritten} B -> ${out.vpath}`,
+      }],
+    },
+    execute: async (args) => {
+      const res = await hub.vfsWrite({
+        path: args.path,
+        content: args.content,
+        ...(args.append === undefined ? {} : { append: args.append }),
+      })
+      return {
+        vpath: res.vpath,
+        nodeName: res.nodeName,
+        bytesWritten: res.bytesWritten,
+      }
+    },
+  })
+}

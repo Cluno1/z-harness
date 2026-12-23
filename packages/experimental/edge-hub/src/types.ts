@@ -585,7 +585,7 @@ export type EdgeBrainExecutor = (request: {
 }) => Promise<{ readonly text: string; readonly model?: string }>
 
 /** Supported symmetric peer RPC methods executed between equal z-harness nodes. */
-export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'brain.runTurn' | 'shell.exec'
+export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'fs.writeFile' | 'brain.runTurn' | 'shell.exec'
 
 /** Options for invoking a remote peer RPC over the network substrate. */
 export interface EdgePeerRpcCallOptions {
@@ -791,3 +791,83 @@ export interface EdgeVfsExecResult {
   /** True when the target machine's OS sandbox denied a file effect. */
   readonly sandboxDenied?: boolean
 }
+
+/** Result of writing a UTF-8 text file on a local or peer node. */
+export interface EdgeWriteFileResult {
+  /** Node id that executed the write. */
+  readonly nodeId: EdgeNodeId
+  /** Node display name. */
+  readonly nodeName: string
+  /** Resolved local path written on that node. */
+  readonly resolvedPath: string
+  /** Number of UTF-8 bytes written. */
+  readonly bytesWritten: number
+}
+
+/** Request to write a UTF-8 text file via the unified virtual filesystem. */
+export interface EdgeVfsWriteRequest {
+  /** Unified virtual file path inside a mounted root (e.g. `/win/Desktop/notes.txt`). */
+  readonly path: string
+  /** UTF-8 text content to write. */
+  readonly content: string
+  /** Append instead of overwriting when true. */
+  readonly append?: boolean
+}
+
+/** Structured result of writing a file through the unified execution layer. */
+export interface EdgeVfsWriteResult {
+  /** Canonical virtual file path written. */
+  readonly vpath: string
+  /** Node name that executed the write. */
+  readonly nodeName: string
+  /** Number of UTF-8 bytes written. */
+  readonly bytesWritten: number
+}
+
+/** Three-tier per-machine execution gateway policy mode. */
+export type ExecutionPolicyMode = 'ask-always' | 'allow-list' | 'full-allow'
+
+/** Per-machine execution gateway configuration. */
+export interface ExecutionGatewayPolicy {
+  /** Enforcement tier for incoming write and shell execution requests. */
+  readonly mode: ExecutionPolicyMode
+  /** Command prefixes automatically allowed under `allow-list` mode (e.g. `ls`, `git status`, `rg`). */
+  readonly allowList: readonly string[]
+  /** Command prefixes unconditionally denied regardless of mode (e.g. `shutdown`, `reboot`). */
+  readonly denyList: readonly string[]
+  /** When true (default), dangerous commands/paths always pause for human confirmation even under `full-allow`. */
+  readonly dangerGuard: boolean
+}
+
+/** Action descriptor evaluated by a machine's local {@link ExecutionGateway}. */
+export interface ExecutionGateRequest {
+  /** Operation kind. */
+  readonly kind: 'fs.writeFile' | 'shell.exec'
+  /** Target path (file path for write, or working directory for shell exec). */
+  readonly targetPath: string
+  /** Shell command text when `kind === 'shell.exec'`. */
+  readonly command?: string
+  /** Optional originating peer node id (`'local'` for local origin). */
+  readonly originNodeId?: string
+}
+
+/** Outcome returned by {@link ExecutionGateway.authorize}. */
+export interface ExecutionGateDecision {
+  /** Whether the operation is allowed to proceed into the local executor/sandbox. */
+  readonly allowed: boolean
+  /** Detailed authorization status. */
+  readonly status: 'allowed' | 'denied' | 'needs-confirmation'
+  /** True when the independent danger guard flagged this operation. */
+  readonly dangerous: boolean
+  /** Name of the triggered danger rule, if any. */
+  readonly dangerRule?: string
+  /** Human-readable reason explaining the decision. */
+  readonly reason: string
+}
+
+/** Local operator approval callback registered on a node (CLI `[y/N]` prompt or Web approval dialog). */
+export type ExecutionApprover = (request: ExecutionGateRequest & {
+  readonly dangerous: boolean
+  readonly dangerRule?: string
+  readonly reason: string
+}) => Promise<boolean>

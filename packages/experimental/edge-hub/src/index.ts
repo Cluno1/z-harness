@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_PROXY_SCAN_PORTS } from './egress-discovery.ts'
+import { DEFAULT_EXEC_ALLOW_LIST, DEFAULT_EXEC_DENY_LIST } from './execution-gateway.ts'
 import { createLocalAgentBrainExecutor } from './local-brain.ts'
 import { registerLocalNode } from './local-node.ts'
 import { defaultMockLocalChannels, emitMockInboundEvent, registerMockMessaging } from './mock-messaging.ts'
@@ -29,6 +30,7 @@ import {
   createVfsExecTool,
   createVfsListTool,
   createVfsReadTool,
+  createVfsWriteTool,
 } from './tools.ts'
 import {
   edgeEgressId,
@@ -37,6 +39,7 @@ import {
   type EdgeChannelKind,
   type EdgeRelayEndpointConfig,
   type EdgeRiskLevel,
+  type ExecutionPolicyMode,
 } from './types.ts'
 
 export { findMatchingModel, selectBrainRoute } from './brain-router.ts'
@@ -49,7 +52,21 @@ export {
 } from './crypto-e2ee.ts'
 export { DEFAULT_PROXY_SCAN_PORTS, discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 export { DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, executeFetchViaEgress, probeEgress } from './egress-executor.ts'
-export { DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_READ_BYTES, executeListDir, executeReadFile, resolveAllowedPath } from './fs-executor.ts'
+export {
+  DEFAULT_EXEC_ALLOW_LIST,
+  DEFAULT_EXEC_DENY_LIST,
+  detectDangerousOperation,
+  ExecutionGateway,
+} from './execution-gateway.ts'
+export {
+  DEFAULT_MAX_DIR_ENTRIES,
+  DEFAULT_MAX_READ_BYTES,
+  executeListDir,
+  executeReadFile,
+  executeWriteFile,
+  resolveAllowedPath,
+  resolveAllowedWritePath,
+} from './fs-executor.ts'
 export { createLocalAgentBrainExecutor } from './local-brain.ts'
 export { detectEdgePlatform, registerLocalNode, type LocalNodeOptions } from './local-node.ts'
 export {
@@ -98,6 +115,7 @@ export {
   createVfsExecTool,
   createVfsListTool,
   createVfsReadTool,
+  createVfsWriteTool,
 } from './tools.ts'
 export {
   deriveMountRoots,
@@ -169,6 +187,14 @@ export {
   type EdgeVfsExecResult,
   type EdgeVfsListResult,
   type EdgeVfsReadResult,
+  type EdgeVfsWriteRequest,
+  type EdgeVfsWriteResult,
+  type EdgeWriteFileResult,
+  type ExecutionApprover,
+  type ExecutionGateDecision,
+  type ExecutionGateRequest,
+  type ExecutionGatewayPolicy,
+  type ExecutionPolicyMode,
   type InboundEvent,
   type MessageRouteCandidate,
   type MessageRouteDecision,
@@ -226,6 +252,14 @@ export interface Config {
   brainPriority: number
   /** Models or aliases advertised by this node's brain (e.g. `['llm1']` or `[{ id: 'llm2', provider: 'openai', model: 'gpt-4.1' }]`). */
   brainModels: Array<string | EdgeBrainModelDescriptor>
+  /** Local Execution Layer Gateway mode (`ask-always` | `allow-list` | `full-allow`). */
+  execPolicyMode: ExecutionPolicyMode
+  /** Command prefixes permitted automatically under `allow-list` mode. */
+  execAllowList: string[]
+  /** Command prefixes unconditionally denied by the local execution gateway. */
+  execDenyList: string[]
+  /** When true, dangerous commands/paths always pause for human confirmation even under `full-allow`. */
+  execDangerGuard: boolean
 }
 
 /** Loader configuration schema and defaults. */
@@ -263,6 +297,10 @@ export const Config: z<Partial<Config>, Config> = z.object({
       }),
     ]),
   ).default([]),
+  execPolicyMode: z.union(['ask-always', 'allow-list', 'full-allow'] as const).default('allow-list'),
+  execAllowList: z.array(z.string()).default([...DEFAULT_EXEC_ALLOW_LIST]),
+  execDenyList: z.array(z.string()).default([...DEFAULT_EXEC_DENY_LIST]),
+  execDangerGuard: z.boolean().default(true),
 })
 
 /**
@@ -276,6 +314,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     heartbeatTimeoutMs: config.heartbeatTimeoutMs,
     requireConfirmationAtOrAbove: config.requireConfirmationAtOrAbove,
     maxRecentEvents: config.maxRecentEvents,
+    executionPolicy: {
+      mode: config.execPolicyMode,
+      allowList: config.execAllowList,
+      denyList: config.execDenyList,
+      dangerGuard: config.execDangerGuard,
+    },
   })
 
   const configuredBrainModels: EdgeBrainModelDescriptor[] = config.brainModels
@@ -349,6 +393,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     toolCtx.effect(() => toolCtx.tools.register(createReadFileTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createVfsListTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createVfsReadTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createVfsWriteTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createVfsExecTool(hub)))
   })
 

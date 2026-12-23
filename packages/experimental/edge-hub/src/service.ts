@@ -11,7 +11,8 @@ import type {} from '@deepseek-ai/dsh-shell'
 import { selectBrainRoute } from './brain-router.ts'
 import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
-import { executeListDir, executeReadFile, resolveAllowedPath } from './fs-executor.ts'
+import { ExecutionGateway } from './execution-gateway.ts'
+import { executeListDir, executeReadFile, executeWriteFile, resolveAllowedPath } from './fs-executor.ts'
 import { NetworkSubstrate } from './network-substrate.ts'
 import { deriveMountRoots, parseVfsPath, ReactiveVfsTree, resolveMountTarget } from './vfs-tree.ts'
 import type {
@@ -50,6 +51,11 @@ import type {
   EdgeVfsExecResult,
   EdgeVfsListResult,
   EdgeVfsReadResult,
+  EdgeVfsWriteRequest,
+  EdgeVfsWriteResult,
+  EdgeWriteFileResult,
+  ExecutionApprover,
+  ExecutionGatewayPolicy,
   InboundEvent,
   MessageRouteCandidate,
   MessageRouteDecision,
@@ -124,6 +130,8 @@ export interface EdgeHubServiceOptions {
   readonly maxRecentEvents: number
   /** Clock function for deterministic testing (defaults to `Date.now`). */
   readonly now?: () => number
+  /** Initial local Execution Layer Gateway policy (mode, allow/deny lists, danger guard). */
+  readonly executionPolicy?: Partial<ExecutionGatewayPolicy>
 }
 
 const RISK_RANK: Readonly<Record<EdgeRiskLevel, number>> = {
@@ -150,6 +158,8 @@ export class EdgeHubService extends Service {
   readonly network: NetworkSubstrate = new NetworkSubstrate()
   /** Vue-inspired reactive top-level VFS mount skeleton with minimal diffing and watchers. */
   readonly vfs: ReactiveVfsTree = new ReactiveVfsTree()
+  /** Local Execution Layer Gateway enforcing three-tier policy, allow/deny lists, and danger guard. */
+  readonly executionGateway: ExecutionGateway
   private readonly nodes = new Map<EdgeNodeId, EdgeNodeDescriptor>()
   private readonly egresses = new Map<EdgeEgressId, EdgeEgressDescriptor>()
   private readonly contacts = new Map<string, ContactRoute>()
@@ -167,6 +177,16 @@ export class EdgeHubService extends Service {
     super(ctx, 'edgeHub')
     this.options = options
     this.now = options.now ?? (() => Date.now())
+    this.executionGateway = new ExecutionGateway(options.executionPolicy)
+  }
+
+  /**
+   * Register the local human approval handler consulted by this node's {@link ExecutionGateway}.
+   * @param approver - async approval callback (e.g. CLI `[y/N]` prompt or Web approval dialog).
+   * @returns disposer that unregisters this approver.
+   */
+  registerExecutionApprover(approver: ExecutionApprover): () => void {
+    return this.executionGateway.registerApprover(approver)
   }
 
   /**
@@ -508,19 +528,112 @@ export class EdgeHubService extends Service {
   }
 
   /**
-   * Execute a command locally through this machine's mounted `ctx.shell` (inheriting OS-level
-   * Seatbelt / bwrap / Landlock / Windows ACL sandboxing) after verifying `workdir` is inside `allowedRoots`.
-   * @param request - working directory, command string, and optional timeout.
+   * Write a UTF-8 file locally after passing this node's local {@link ExecutionGateway}
+   * and `allowedRoots` path-boundary check.
+   * @param request - target path, UTF-8 content, optional append flag, and origin node id.
+   * @returns structured write result.
+   */
+  async executeLocalWriteFile(request: {
+    readonly path: string
+    readonly content: string
+    readonly append?: boolean
+    readonly originNodeId?: string
+  }): Promise<EdgeWriteFileResult> {
+    const local = this.getLocalNode()
+    if (local === undefined) {
+      throw new Error('Local node unavailable')
+    }
+    const decision = await this.executionGateway.authorize({
+      kind: 'fs.writeFile',
+      targetPath: request.path,
+      originNodeId: request.originNodeId ?? 'local',
+    })
+    if (!decision.allowed) {
+      throw new Error(`[execution-gateway:${decision.status}] ${decision.reason}`)
+    }
+    return executeWriteFile({
+      nodeId: local.id,
+      nodeName: local.name,
+      path: request.path,
+      content: request.content,
+      allowedRoots: local.allowedRoots ?? [],
+      ...(request.append === undefined ? {} : { append: request.append }),
+    })
+  }
+
+  /**
+   * Write a UTF-8 file via its unified virtual path (`/win/Desktop/notes.txt`, `/mac/code/a.ts`),
+   * enforced by the target machine's local {@link ExecutionGateway} and `allowedRoots` boundary.
+   * @param request - unified virtual path, UTF-8 content, and optional append flag.
+   * @returns structured write result.
+   */
+  async vfsWrite(request: EdgeVfsWriteRequest): Promise<EdgeVfsWriteResult> {
+    const parsed = parseVfsPath(request.path)
+    if (parsed.kind !== 'machine') {
+      throw new Error(`Virtual write path "${request.path}" must point to a file inside a mounted machine root`)
+    }
+    const target = this.resolveTargetNode(parsed.nodeSelector)
+    if (target === undefined) {
+      throw new Error(`No online node matching virtual path segment "/${parsed.nodeSelector}"`)
+    }
+    const resolved = resolveMountTarget(target.allowedRoots, parsed.segments)
+    if (resolved === undefined || resolved.relativePath === '.') {
+      throw new Error(`Virtual write path "${request.path}" must name a file inside a mounted root on "${target.name}"`)
+    }
+    const remotePath = joinRemoteMountPath(resolved.mount.path, resolved.relativePath)
+    const canonicalVpath = `/${target.name}/${resolved.mount.alias}/${resolved.relativePath}`
+    const localName = this.getLocalNode()?.name ?? 'local'
+
+    if (target.isLocal) {
+      const outcome = await this.executeLocalWriteFile({
+        path: remotePath,
+        content: request.content,
+        originNodeId: localName,
+        ...(request.append === undefined ? {} : { append: request.append }),
+      })
+      return { vpath: canonicalVpath, nodeName: outcome.nodeName, bytesWritten: outcome.bytesWritten }
+    }
+
+    const raw = await this.network.callPeer(
+      target.id,
+      'fs.writeFile',
+      {
+        path: remotePath,
+        content: request.content,
+        originNodeId: localName,
+        ...(request.append === undefined ? {} : { append: request.append }),
+      },
+      { taskProfile: 'bulk' },
+    )
+    const outcome = raw as EdgeWriteFileResult
+    return { vpath: canonicalVpath, nodeName: outcome.nodeName, bytesWritten: outcome.bytesWritten }
+  }
+
+  /**
+   * Execute a command locally through this machine's local {@link ExecutionGateway} and mounted
+   * `ctx.shell` (inheriting OS-level Seatbelt / bwrap / Landlock / Windows ACL sandboxing)
+   * after verifying `workdir` is inside `allowedRoots`.
+   * @param request - working directory, command string, optional timeout, and origin node id.
    * @returns structured execution result with sandbox facts.
    */
   async executeLocalShellCommand(request: {
     readonly workdir: string
     readonly command: string
     readonly timeoutMs?: number
+    readonly originNodeId?: string
   }): Promise<Omit<EdgeVfsExecResult, 'vpath'>> {
     const local = this.getLocalNode()
     if (local === undefined) {
       throw new Error('Local node unavailable')
+    }
+    const decision = await this.executionGateway.authorize({
+      kind: 'shell.exec',
+      targetPath: request.workdir,
+      command: request.command,
+      originNodeId: request.originNodeId ?? 'local',
+    })
+    if (!decision.allowed) {
+      throw new Error(`[execution-gateway:${decision.status}] ${decision.reason}`)
     }
     const shell = this.ctx.get('shell')
     if (shell === undefined) {
@@ -569,10 +682,12 @@ export class EdgeHubService extends Service {
       ? `/${target.name}/${resolved.mount.alias}`
       : `/${target.name}/${resolved.mount.alias}/${resolved.relativePath}`
 
+    const localName = this.getLocalNode()?.name ?? 'local'
     if (target.isLocal) {
       const outcome = await this.executeLocalShellCommand({
         workdir: remoteWorkdir,
         command: request.command,
+        originNodeId: localName,
         ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       })
       return { vpath: canonicalVpath, ...outcome }
@@ -584,6 +699,7 @@ export class EdgeHubService extends Service {
       {
         workdir: remoteWorkdir,
         command: request.command,
+        originNodeId: localName,
         ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       },
       {

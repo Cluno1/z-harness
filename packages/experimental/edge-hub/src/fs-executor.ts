@@ -6,9 +6,15 @@
  * @module @deepseek-ai/dsh-edge-hub
  */
 
-import { open, readdir, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { EdgeDirEntry, EdgeListDirResult, EdgeNodeId, EdgeReadFileResult } from './types.ts'
+import { appendFile, mkdir, open, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import type {
+  EdgeDirEntry,
+  EdgeListDirResult,
+  EdgeNodeId,
+  EdgeReadFileResult,
+  EdgeWriteFileResult,
+} from './types.ts'
 
 /** Default maximum directory entries returned by `executeListDir`. */
 export const DEFAULT_MAX_DIR_ENTRIES = 200
@@ -161,5 +167,101 @@ export async function executeReadFile(options: {
     content: buffer.toString('utf8'),
     totalBytes: info.size,
     truncated: info.size > maxBytes,
+  }
+}
+
+/**
+ * Resolve a target file path for writing (even when the file or nested subdirectories do not exist yet)
+ * by canonicalizing the nearest existing ancestor and verifying containment inside `allowedRoots`.
+ * @param targetPath - requested file path.
+ * @param allowedRoots - non-empty whitelist of directories exposed by this node.
+ * @returns canonical target file path guaranteed to stay inside `allowedRoots`.
+ */
+export async function resolveAllowedWritePath(
+  targetPath: string,
+  allowedRoots: readonly string[],
+): Promise<string> {
+  if (allowedRoots.length === 0) {
+    throw new Error('This node has no allowedRoots configured for filesystem writes.')
+  }
+
+  const canonicalRoots = await Promise.all(
+    allowedRoots.map(async (rawRoot) => {
+      const root = stripAllowedRootAlias(rawRoot)
+      try {
+        return await realpath(resolve(root))
+      } catch (_err: unknown) {
+        return resolve(root)
+      }
+    }),
+  )
+
+  const primaryRoot = canonicalRoots[0]
+  if (primaryRoot === undefined) {
+    throw new Error('This node has no allowedRoots configured for filesystem writes.')
+  }
+
+  const trimmed = targetPath.trim()
+  if (trimmed === '' || trimmed === '.') {
+    throw new Error('Target file path must not be empty.')
+  }
+
+  const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(primaryRoot, trimmed)
+
+  const trailingSegments: string[] = []
+  let probe = candidate
+  while (true) {
+    try {
+      const realAncestor = await realpath(probe)
+      const finalPath = trailingSegments.length === 0
+        ? realAncestor
+        : join(realAncestor, ...trailingSegments.reverse())
+      const permitted = canonicalRoots.some((root) => {
+        const rel = relative(root, finalPath)
+        return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+      })
+      if (!permitted) {
+        throw new Error(`Access denied: "${targetPath}" is outside allowedRoots [${allowedRoots.join(', ')}]`)
+      }
+      return finalPath
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.startsWith('Access denied:')) {
+        throw err
+      }
+      const parent = dirname(probe)
+      if (parent === probe) {
+        throw new Error(`Access denied: "${targetPath}" has no valid ancestor inside allowedRoots`)
+      }
+      trailingSegments.push(basename(probe))
+      probe = parent
+    }
+  }
+}
+
+/**
+ * Write or append UTF-8 text to a whitelisted file path on the current machine.
+ * @param options - owning node identity, target path, UTF-8 content, allowed roots, and append flag.
+ * @returns structured write result with byte count.
+ */
+export async function executeWriteFile(options: {
+  readonly nodeId: EdgeNodeId
+  readonly nodeName: string
+  readonly path: string
+  readonly content: string
+  readonly allowedRoots: readonly string[]
+  readonly append?: boolean
+}): Promise<EdgeWriteFileResult> {
+  const resolvedPath = await resolveAllowedWritePath(options.path, options.allowedRoots)
+  await mkdir(dirname(resolvedPath), { recursive: true })
+  if (options.append) {
+    await appendFile(resolvedPath, options.content, 'utf8')
+  } else {
+    await writeFile(resolvedPath, options.content, 'utf8')
+  }
+  return {
+    nodeId: options.nodeId,
+    nodeName: options.nodeName,
+    resolvedPath,
+    bytesWritten: Buffer.byteLength(options.content, 'utf8'),
   }
 }

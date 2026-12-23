@@ -1031,13 +1031,26 @@ export class EdgePeerMesh {
           allowedRoots: local.allowedRoots ?? [],
           ...(maxBytes === undefined ? {} : { maxBytes }),
         })
+      } else if (req.method === 'fs.writeFile') {
+        const targetPath = typeof req.params.path === 'string' ? req.params.path : ''
+        const content = typeof req.params.content === 'string' ? req.params.content : ''
+        const append = typeof req.params.append === 'boolean' ? req.params.append : undefined
+        const originNodeId = typeof req.params.originNodeId === 'string' ? req.params.originNodeId : 'remote'
+        result = await this.hub.executeLocalWriteFile({
+          path: targetPath,
+          content,
+          originNodeId,
+          ...(append === undefined ? {} : { append }),
+        })
       } else if (req.method === 'shell.exec') {
         const workdir = typeof req.params.workdir === 'string' ? req.params.workdir : '.'
         const command = typeof req.params.command === 'string' ? req.params.command : ''
         const timeoutMs = typeof req.params.timeoutMs === 'number' ? req.params.timeoutMs : undefined
+        const originNodeId = typeof req.params.originNodeId === 'string' ? req.params.originNodeId : 'remote'
         result = await this.hub.executeLocalShellCommand({
           workdir,
           command,
+          originNodeId,
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
         })
       } else {
