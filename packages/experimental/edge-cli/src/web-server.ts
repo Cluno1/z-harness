@@ -30,12 +30,16 @@ export type WebCliRunnerFactory = (output: Writable) => WebCliSessionRunner
 
 /** Configuration options for {@link EdgeWebServer}. */
 export interface EdgeWebServerOptions {
-  /** Bind address (defaults to `'127.0.0.1'`). Non-loopback binds require `token`. */
+  /** Bind address (defaults to `'127.0.0.1'`). Non-loopback binds require `token` or `username`+`password`. */
   readonly host: string
   /** TCP listen port (`0` selects an ephemeral OS port). */
   readonly port: number
-  /** Shared secret required for `/ws` authentication; mandatory on non-loopback hosts. */
+  /** Shared secret accepted for `/ws` token authentication. */
   readonly token?: string
+  /** Optional login username for `/ws` account+password authentication (must pair with `password`). */
+  readonly username?: string
+  /** Optional login password for `/ws` account+password authentication (must pair with `username`). */
+  readonly password?: string
   /** Optional browser tab title. */
   readonly title?: string
   /** Factory producing a session runner for each authenticated browser client. */
@@ -156,6 +160,7 @@ export class EdgeWebServer {
   private readonly options: EdgeWebServerOptions
   private readonly plainStyle = createTerminalStyle(false)
   private readonly clients = new Set<ClientState>()
+  private readonly sessionTokens = new Set<string>()
   private readonly pendingApprovals = new Map<string, PendingApproval>()
   private readonly disposers: (() => void)[] = []
   private httpServer: Server | undefined
@@ -190,16 +195,23 @@ export class EdgeWebServer {
   async start(): Promise<EdgeWebListenInfo> {
     if (this.listenInfo !== undefined) return this.listenInfo
     const token = this.options.token?.trim()
-    if (!isLoopbackHost(this.options.host) && (!token || token.length === 0)) {
+    const username = this.options.username?.trim()
+    const password = this.options.password
+    const hasTokenAuth = Boolean(token && token.length > 0)
+    const hasPasswordAuth = Boolean(username && username.length > 0 && password !== undefined && password.length > 0)
+    const requireAuth = hasTokenAuth || hasPasswordAuth
+
+    if (!isLoopbackHost(this.options.host) && !requireAuth) {
       throw new Error(
-        `Refusing to bind EdgeWebServer on non-loopback host "${this.options.host}" without an auth token. Set EDGE_WEB_TOKEN or EDGE_HUB_TOKEN.`,
+        `Refusing to bind EdgeWebServer on non-loopback host "${this.options.host}" without auth credentials. Set EDGE_WEB_TOKEN / EDGE_HUB_TOKEN or EDGE_WEB_USERNAME + EDGE_WEB_PASSWORD.`,
       )
     }
 
-    const requireAuth = Boolean(token && token.length > 0)
     const html = renderWebCliHtml({
       title: this.options.title ?? 'z-harness Web CLI',
       requireAuth,
+      allowPasswordAuth: hasPasswordAuth,
+      allowTokenAuth: hasTokenAuth,
     })
 
     const server = createServer((req, res) => {
@@ -215,7 +227,10 @@ export class EdgeWebServer {
         return
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        this.attachClient(ws, req, token)
+        this.attachClient(ws, req, {
+          ...(hasTokenAuth && token !== undefined ? { token } : {}),
+          ...(hasPasswordAuth && username !== undefined && password !== undefined ? { username, password } : {}),
+        })
       })
     })
 
@@ -286,6 +301,7 @@ export class EdgeWebServer {
       client.socket.close(1001, 'Server shutting down')
     }
     this.clients.clear()
+    this.sessionTokens.clear()
     const wss = this.wss
     const server = this.httpServer
     this.wss = undefined
@@ -335,7 +351,11 @@ export class EdgeWebServer {
     res.end('Not found')
   }
 
-  private attachClient(socket: WebSocket, req: IncomingMessage, expectedToken: string | undefined): void {
+  private attachClient(
+    socket: WebSocket,
+    req: IncomingMessage,
+    authConfig: { readonly token?: string; readonly username?: string; readonly password?: string },
+  ): void {
     const state: ClientState = {
       socket,
       authenticated: false,
@@ -344,12 +364,12 @@ export class EdgeWebServer {
     }
     this.clients.add(state)
 
-    const requireAuth = Boolean(expectedToken && expectedToken.length > 0)
+    const requireAuth = Boolean(authConfig.token || (authConfig.username && authConfig.password))
     const headerToken = extractBearerToken(req)
     if (!requireAuth) {
-      this.activateClient(state)
-    } else if (headerToken !== undefined && expectedToken !== undefined && safeTokenEqual(headerToken, expectedToken)) {
-      this.activateClient(state)
+      this.activateClient(state, undefined)
+    } else if (headerToken !== undefined && authConfig.token !== undefined && safeTokenEqual(headerToken, authConfig.token)) {
+      this.activateClient(state, this.issueSessionToken())
     } else {
       this.send(socket, { type: 'auth-required' })
     }
@@ -364,7 +384,7 @@ export class EdgeWebServer {
       } catch {
         return
       }
-      this.handleClientMessage(state, msg, expectedToken)
+      this.handleClientMessage(state, msg, authConfig)
     })
 
     socket.on('close', () => {
@@ -375,7 +395,24 @@ export class EdgeWebServer {
     })
   }
 
-  private activateClient(state: ClientState): void {
+  private issueSessionToken(): string {
+    const token = randomBytes(24).toString('hex')
+    this.sessionTokens.add(token)
+    if (this.sessionTokens.size > 64) {
+      const oldest = this.sessionTokens.values().next().value
+      if (oldest !== undefined) this.sessionTokens.delete(oldest)
+    }
+    return token
+  }
+
+  private verifySessionToken(candidate: string): boolean {
+    for (const active of this.sessionTokens) {
+      if (safeTokenEqual(candidate, active)) return true
+    }
+    return false
+  }
+
+  private activateClient(state: ClientState, sessionToken: string | undefined): void {
     state.authenticated = true
     const output = new Writable({
       write: (chunk, _enc, cb) => {
@@ -385,7 +422,10 @@ export class EdgeWebServer {
       },
     })
     state.runner = this.options.createRunner(output)
-    this.send(state.socket, { type: 'auth-ok' })
+    this.send(state.socket, {
+      type: 'auth-ok',
+      ...(sessionToken === undefined ? {} : { sessionToken }),
+    })
     this.send(state.socket, { type: 'status', status: buildWebStatusSnapshot(this.hub) })
     this.send(state.socket, { type: 'output', chunk: `${renderBannerCard(this.hub, this.plainStyle)}\n` })
   }
@@ -393,20 +433,37 @@ export class EdgeWebServer {
   private handleClientMessage(
     state: ClientState,
     msg: Record<string, unknown>,
-    expectedToken: string | undefined,
+    authConfig: { readonly token?: string; readonly username?: string; readonly password?: string },
   ): void {
     const type = msg.type
     if (type === 'auth') {
-      if (expectedToken === undefined || expectedToken.length === 0) {
-        if (!state.authenticated) this.activateClient(state)
+      const requireAuth = Boolean(authConfig.token || (authConfig.username && authConfig.password))
+      if (!requireAuth) {
+        if (!state.authenticated) this.activateClient(state, undefined)
         return
       }
-      const provided = typeof msg.token === 'string' ? msg.token.trim() : ''
-      if (safeTokenEqual(provided, expectedToken)) {
-        if (!state.authenticated) this.activateClient(state)
-      } else {
-        this.send(state.socket, { type: 'auth-error', error: 'Invalid access token.' })
+      const providedSession = typeof msg.sessionToken === 'string' ? msg.sessionToken.trim() : ''
+      if (providedSession !== '' && this.verifySessionToken(providedSession)) {
+        if (!state.authenticated) this.activateClient(state, providedSession)
+        return
       }
+      const providedToken = typeof msg.token === 'string' ? msg.token.trim() : ''
+      if (providedToken !== '' && authConfig.token !== undefined && safeTokenEqual(providedToken, authConfig.token)) {
+        if (!state.authenticated) this.activateClient(state, this.issueSessionToken())
+        return
+      }
+      const providedUser = typeof msg.username === 'string' ? msg.username.trim() : ''
+      const providedPass = typeof msg.password === 'string' ? msg.password : ''
+      if (
+        authConfig.username !== undefined
+        && authConfig.password !== undefined
+        && safeTokenEqual(providedUser, authConfig.username)
+        && safeTokenEqual(providedPass, authConfig.password)
+      ) {
+        if (!state.authenticated) this.activateClient(state, this.issueSessionToken())
+        return
+      }
+      this.send(state.socket, { type: 'auth-error', error: 'Invalid credentials.' })
       return
     }
 

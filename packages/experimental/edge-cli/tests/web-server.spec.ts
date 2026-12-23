@@ -226,4 +226,65 @@ describe('EdgeWebServer', () => {
     const resolvedMsg = await collector.waitFor(m => m.type === 'approval-resolved')
     expect(resolvedMsg.approved).toBe(true)
   })
+
+  it('supports username+password login, issues a sessionToken for reconnect, and keeps token fallback', async () => {
+    const { ctx, dispose } = await createHubContext()
+    const server = new EdgeWebServer(ctx, ctx.edgeHub, {
+      host: '127.0.0.1',
+      port: 0,
+      token: 'fallback-token',
+      username: 'alice',
+      password: 'PassWord.123',
+      createRunner: output => new EdgeCliController(ctx, ctx.edgeHub, {
+        input: createWebDummyInput(),
+        output,
+      }),
+    })
+    const info = await server.start()
+    cleanups.push(async () => {
+      await server.stop()
+      await dispose()
+    })
+
+    const html = await (await fetch(info.url)).text()
+    expect(html).toContain('const ALLOW_PASSWORD_AUTH = true;')
+    expect(html).toContain('const ALLOW_TOKEN_AUTH = true;')
+
+    const ws1 = new WebSocket(`ws://127.0.0.1:${info.port}/ws`)
+    cleanups.push(async () => {
+      ws1.close()
+    })
+    const c1 = createMessageCollector(ws1)
+    await new Promise<void>((resolve, reject) => {
+      ws1.once('open', () => {
+        resolve()
+      })
+      ws1.once('error', reject)
+    })
+    await c1.waitFor(m => m.type === 'auth-required')
+
+    ws1.send(JSON.stringify({ type: 'auth', username: 'alice', password: 'wrong' }))
+    await c1.waitFor(m => m.type === 'auth-error')
+
+    ws1.send(JSON.stringify({ type: 'auth', username: 'alice', password: 'PassWord.123' }))
+    const okMsg = await c1.waitFor(m => m.type === 'auth-ok')
+    const sessionToken = typeof okMsg.sessionToken === 'string' ? okMsg.sessionToken : ''
+    expect(sessionToken.length).toBeGreaterThan(16)
+
+    // Reconnect using only the issued sessionToken (never storing plaintext password).
+    const ws2 = new WebSocket(`ws://127.0.0.1:${info.port}/ws`)
+    cleanups.push(async () => {
+      ws2.close()
+    })
+    const c2 = createMessageCollector(ws2)
+    await new Promise<void>((resolve, reject) => {
+      ws2.once('open', () => {
+        resolve()
+      })
+      ws2.once('error', reject)
+    })
+    await c2.waitFor(m => m.type === 'auth-required')
+    ws2.send(JSON.stringify({ type: 'auth', sessionToken }))
+    await c2.waitFor(m => m.type === 'auth-ok')
+  })
 })

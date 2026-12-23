@@ -12,8 +12,12 @@
 export interface WebCliHtmlOptions {
   /** Browser tab title and header label. */
   readonly title: string
-  /** Whether the server requires token authentication before opening an interactive session. */
+  /** Whether the server requires authentication before opening an interactive session. */
   readonly requireAuth: boolean
+  /** Whether username + password login is enabled on the server. */
+  readonly allowPasswordAuth?: boolean
+  /** Whether static access token login is enabled on the server. */
+  readonly allowTokenAuth?: boolean
 }
 
 function escapeHtml(text: string): string {
@@ -32,6 +36,8 @@ function escapeHtml(text: string): string {
 export function renderWebCliHtml(options: WebCliHtmlOptions): string {
   const safeTitle = escapeHtml(options.title)
   const requireAuthLiteral = options.requireAuth ? 'true' : 'false'
+  const allowPasswordLiteral = options.allowPasswordAuth ? 'true' : 'false'
+  const allowTokenLiteral = options.allowTokenAuth === false ? 'false' : 'true'
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -300,6 +306,28 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
     word-break: break-all;
     font-size: 12px;
   }
+  .auth-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .auth-tab {
+    flex: 1;
+    background: var(--bg);
+    color: var(--dim);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .auth-tab.active {
+    color: var(--cyan);
+    border-color: var(--cyan);
+    background: var(--panel-alt);
+  }
+  .hidden { display: none !important; }
   .modal-actions {
     display: flex;
     justify-content: flex-end;
@@ -356,9 +384,19 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
 <div id="auth-modal" class="modal-backdrop">
   <div class="modal">
     <h3>Authenticate Web CLI</h3>
-    <p style="margin:0 0 10px 0;color:var(--dim);">Enter the configured <code>EDGE_WEB_TOKEN</code> (or <code>EDGE_HUB_TOKEN</code>) to connect.</p>
+    <div id="auth-tabs" class="auth-tabs hidden">
+      <button id="tab-password" class="auth-tab active" type="button">Account</button>
+      <button id="tab-token" class="auth-tab" type="button">Access Token</button>
+    </div>
     <form id="auth-form">
-      <input id="auth-token" class="cmd-input" style="width:100%;margin-bottom:10px;" type="password" placeholder="Access token" autocomplete="current-password" />
+      <div id="auth-password-fields" class="hidden">
+        <input id="auth-username" class="cmd-input" style="width:100%;margin-bottom:8px;" type="text" placeholder="Username" autocomplete="username" />
+        <input id="auth-password" class="cmd-input" style="width:100%;margin-bottom:10px;" type="password" placeholder="Password" autocomplete="current-password" />
+      </div>
+      <div id="auth-token-fields" class="hidden">
+        <p style="margin:0 0 8px 0;color:var(--dim);font-size:12px;">Enter <code>EDGE_WEB_TOKEN</code> or <code>EDGE_HUB_TOKEN</code>.</p>
+        <input id="auth-token" class="cmd-input" style="width:100%;margin-bottom:10px;" type="password" placeholder="Access token" autocomplete="off" />
+      </div>
       <div id="auth-err" style="color:var(--red);font-size:12px;margin-bottom:8px;min-height:16px;"></div>
       <div class="modal-actions">
         <button class="btn primary" type="submit">Unlock</button>
@@ -381,7 +419,9 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
 <script>
 (() => {
   const REQUIRE_AUTH = ${requireAuthLiteral};
-  const STORAGE_KEY = 'z_harness_web_cli_token';
+  const ALLOW_PASSWORD_AUTH = ${allowPasswordLiteral};
+  const ALLOW_TOKEN_AUTH = ${allowTokenLiteral};
+  const SESSION_KEY = 'z_harness_web_cli_session';
   const outputEl = document.getElementById('output');
   const formEl = document.getElementById('input-form');
   const inputEl = document.getElementById('cmd-input');
@@ -396,8 +436,37 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
 
   const authModal = document.getElementById('auth-modal');
   const authForm = document.getElementById('auth-form');
+  const authTabs = document.getElementById('auth-tabs');
+  const tabPassword = document.getElementById('tab-password');
+  const tabToken = document.getElementById('tab-token');
+  const authPasswordFields = document.getElementById('auth-password-fields');
+  const authTokenFields = document.getElementById('auth-token-fields');
+  const authUsername = document.getElementById('auth-username');
+  const authPassword = document.getElementById('auth-password');
   const authInput = document.getElementById('auth-token');
   const authErr = document.getElementById('auth-err');
+  let authMode = ALLOW_PASSWORD_AUTH ? 'password' : 'token';
+
+  function updateAuthMode(nextMode) {
+    authMode = nextMode;
+    authErr.textContent = '';
+    if (ALLOW_PASSWORD_AUTH && ALLOW_TOKEN_AUTH) {
+      authTabs.classList.remove('hidden');
+    } else {
+      authTabs.classList.add('hidden');
+    }
+    const usePwd = authMode === 'password' && ALLOW_PASSWORD_AUTH;
+    authPasswordFields.classList.toggle('hidden', !usePwd);
+    authTokenFields.classList.toggle('hidden', usePwd);
+    tabPassword.classList.toggle('active', usePwd);
+    tabToken.classList.toggle('active', !usePwd);
+    if (authModal.classList.contains('open')) {
+      (usePwd ? authUsername : authInput).focus();
+    }
+  }
+  updateAuthMode(authMode);
+  tabPassword.addEventListener('click', () => updateAuthMode('password'));
+  tabToken.addEventListener('click', () => updateAuthMode('token'));
 
   const approvalModal = document.getElementById('approval-modal');
   const approvalCard = document.getElementById('approval-card');
@@ -567,14 +636,14 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
     ws = new WebSocket(url);
 
     ws.addEventListener('open', () => {
-      const saved = sessionStorage.getItem(STORAGE_KEY) || '';
+      const savedSession = sessionStorage.getItem(SESSION_KEY) || '';
       if (REQUIRE_AUTH) {
-        if (saved) {
-          sendJson({ type: 'auth', token: saved });
+        if (savedSession) {
+          sendJson({ type: 'auth', sessionToken: savedSession });
         } else {
           setConn('warn', 'Auth required');
           authModal.classList.add('open');
-          authInput.focus();
+          updateAuthMode(authMode);
         }
       }
     });
@@ -586,19 +655,24 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
         authed = false;
         setConn('warn', 'Auth required');
         authModal.classList.add('open');
-        authInput.focus();
+        updateAuthMode(authMode);
         return;
       }
       if (msg.type === 'auth-error') {
         authed = false;
-        sessionStorage.removeItem(STORAGE_KEY);
-        authErr.textContent = msg.error || 'Invalid token';
+        sessionStorage.removeItem(SESSION_KEY);
+        authErr.textContent = msg.error || 'Authentication failed';
         authModal.classList.add('open');
-        authInput.focus();
+        updateAuthMode(authMode);
         return;
       }
       if (msg.type === 'auth-ok') {
         authed = true;
+        if (msg.sessionToken) {
+          sessionStorage.setItem(SESSION_KEY, msg.sessionToken);
+        }
+        authPassword.value = '';
+        authInput.value = '';
         authErr.textContent = '';
         authModal.classList.remove('open');
         setConn('ok', 'Connected');
@@ -680,12 +754,21 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
 
   authForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    if (authMode === 'password' && ALLOW_PASSWORD_AUTH) {
+      const username = authUsername.value.trim();
+      const password = authPassword.value;
+      if (!username || !password) {
+        authErr.textContent = 'Username and password are required.';
+        return;
+      }
+      sendJson({ type: 'auth', username, password });
+      return;
+    }
     const token = authInput.value.trim();
     if (!token) {
       authErr.textContent = 'Token is required.';
       return;
     }
-    sessionStorage.setItem(STORAGE_KEY, token);
     sendJson({ type: 'auth', token });
   });
 

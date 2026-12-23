@@ -81,6 +81,10 @@ export interface Config {
   webHost: string
   /** Environment variable holding the Web UI access token (falls back to `EDGE_HUB_TOKEN`). */
   webTokenEnv: string
+  /** Environment variable holding the optional Web UI login username. */
+  webUsernameEnv: string
+  /** Environment variable holding the optional Web UI login password. */
+  webPasswordEnv: string
   /** Browser tab title shown by the Web CLI page. */
   webTitle: string
 }
@@ -92,6 +96,8 @@ export const Config: z<Partial<Config>, Config> = z.object({
   webPort: z.number().default(0),
   webHost: z.string().default('127.0.0.1'),
   webTokenEnv: z.string().default('EDGE_WEB_TOKEN'),
+  webUsernameEnv: z.string().default('EDGE_WEB_USERNAME'),
+  webPasswordEnv: z.string().default('EDGE_WEB_PASSWORD'),
   webTitle: z.string().default('z-harness Web CLI'),
 })
 
@@ -678,10 +684,13 @@ export function apply(ctx: Context, config: Config): void {
 
   if (enableWeb) {
     const token = (process.env[config.webTokenEnv] ?? process.env.EDGE_HUB_TOKEN ?? '').trim()
+    const username = (process.env[config.webUsernameEnv] ?? '').trim()
+    const password = process.env[config.webPasswordEnv] ?? ''
     webServer = new EdgeWebServer(ctx, ctx.edgeHub, {
       host: config.webHost,
       port: config.webPort,
       ...(token === '' ? {} : { token }),
+      ...(username !== '' && password !== '' ? { username, password } : {}),
       title: config.webTitle,
       createRunner: output => new EdgeCliController(ctx, ctx.edgeHub, {
         input: createWebDummyInput(),
@@ -737,9 +746,17 @@ export function apply(ctx: Context, config: Config): void {
     if (webServer !== undefined) {
       try {
         const info = await webServer.start()
-        const tokenSet = Boolean((process.env[config.webTokenEnv] ?? process.env.EDGE_HUB_TOKEN ?? '').trim())
+        const hasToken = Boolean((process.env[config.webTokenEnv] ?? process.env.EDGE_HUB_TOKEN ?? '').trim())
+        const hasPassword = Boolean((process.env[config.webUsernameEnv] ?? '').trim() && (process.env[config.webPasswordEnv] ?? ''))
+        const authLabel = hasPassword && hasToken
+          ? 'password+token'
+          : hasPassword
+            ? 'password'
+            : hasToken
+              ? 'token'
+              : 'loopback-open'
         process.stderr.write(
-          `[edge-cli] Web CLI listening on ${info.url} (bind=${info.host}:${info.port}, auth=${tokenSet ? 'token' : 'loopback-open'})\n`,
+          `[edge-cli] Web CLI listening on ${info.url} (bind=${info.host}:${info.port}, auth=${authLabel})\n`,
         )
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err)
