@@ -22,6 +22,7 @@ import {
   type BrainTurnHistoryItem,
   type EdgeChannelKind,
   type EdgeHubService,
+  type ExecutionApprover,
 } from '@deepseek-ai/dsh-edge-hub'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -33,6 +34,10 @@ import {
   startThinkingSpinner,
   type TerminalStyle,
 } from './tui.ts'
+import {
+  createWebDummyInput,
+  EdgeWebServer,
+} from './web-server.ts'
 
 export {
   createTerminalStyle,
@@ -44,6 +49,19 @@ export {
   type TerminalStyle,
   type ThinkingSpinner,
 } from './tui.ts'
+export {
+  buildWebStatusSnapshot,
+  createWebDummyInput,
+  EdgeWebServer,
+  isLoopbackHost,
+  type EdgeWebListenInfo,
+  type EdgeWebServerOptions,
+  type WebCliRunnerFactory,
+  type WebCliSessionRunner,
+  type WebCliStatusSnapshot,
+  type WebExecutionApprovalRequest,
+} from './web-server.ts'
+export { renderWebCliHtml, type WebCliHtmlOptions } from './web-ui.ts'
 
 /** Cordis plugin name. */
 export const name = 'edge-cli'
@@ -51,18 +69,30 @@ export const name = 'edge-cli'
 /** Required core hub service; `agents` and `agentDefaultModel` are resolved lazily for LLM turns. */
 export const inject = ['edgeHub'] as const
 
-/** Configuration for the interactive CLI presentation plugin. */
+/** Configuration for the interactive CLI and optional Web CLI presentation plugin. */
 export interface Config {
   /** Prompt string printed before each user input line. */
   prompt: string
   /** Automatically launch the interactive REPL on stdin/stdout when the profile finishes booting. */
   autoStart: boolean
+  /** TCP port for the optional CLI-like Web UI (`0` disables the HTTP/WebSocket server). */
+  webPort: number
+  /** Bind address for the optional Web UI server (defaults to loopback `'127.0.0.1'`). */
+  webHost: string
+  /** Environment variable holding the Web UI access token (falls back to `EDGE_HUB_TOKEN`). */
+  webTokenEnv: string
+  /** Browser tab title shown by the Web CLI page. */
+  webTitle: string
 }
 
 /** Loader configuration schema and defaults. */
 export const Config: z<Partial<Config>, Config> = z.object({
   prompt: z.string().default('❯ '),
   autoStart: z.boolean().default(true),
+  webPort: z.number().default(0),
+  webHost: z.string().default('127.0.0.1'),
+  webTokenEnv: z.string().default('EDGE_WEB_TOKEN'),
+  webTitle: z.string().default('z-harness Web CLI'),
 })
 
 /** Stream pair used by {@link EdgeCliController} for testable terminal I/O. */
@@ -167,10 +197,33 @@ export class EdgeCliController {
   }
 
   /**
+   * Prompt the local terminal operator for one-time execution approval.
+   * @param req - execution approval context from `ExecutionGateway`.
+   * @returns true if approved once, false if rejected or cancelled.
+   */
+  promptApproval(req: Parameters<ExecutionApprover>[0]): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.writeLine(`\n${renderApprovalBox(req, this.style)}`)
+      this.pendingApprovalResolve = resolve
+      this.io.output.write(this.style.bold('Allow once? [y/N]: '))
+    })
+  }
+
+  /** Cancel any pending terminal approval prompt (for example, when resolved by Web CLI). */
+  cancelPendingApproval(approved: boolean): void {
+    if (this.pendingApprovalResolve === undefined) return
+    const resolve = this.pendingApprovalResolve
+    this.pendingApprovalResolve = undefined
+    this.writeLine(approved ? this.style.green('\n[web] Approved once.') : this.style.yellow('\n[web] Rejected.'))
+    resolve(approved)
+  }
+
+  /**
    * Start the interactive readline loop until `/quit` or EOF.
    * @param prompt - prompt string printed on each line.
+   * @param options - optional lifecycle toggles (`registerApprover` defaults to true).
    */
-  async runLoop(prompt: string): Promise<void> {
+  async runLoop(prompt: string, options?: { readonly registerApprover?: boolean }): Promise<void> {
     const disposeInbound = this.ctx.on('edge-hub/inbound-event', (event) => {
       this.writeLine(`\n${this.style.cyan(`[inbound/${event.channelKind}]`)} ${this.style.bold(event.from)}: ${event.subject}`)
     })
@@ -182,14 +235,10 @@ export class EdgeCliController {
         : this.style.yellow(`- ${node.name} (${node.platform}) offline`)
       this.writeLine(`\n${badge}`)
     })
-    // Wire interactive terminal approval into the local Execution Layer Gateway.
-    const disposeApprover = this.hub.registerExecutionApprover((req) => {
-      return new Promise<boolean>((resolve) => {
-        this.writeLine(`\n${renderApprovalBox(req, this.style)}`)
-        this.pendingApprovalResolve = resolve
-        this.io.output.write(this.style.bold('Allow once? [y/N]: '))
-      })
-    })
+    // Wire interactive terminal approval into the local Execution Layer Gateway unless managed externally.
+    const disposeApprover = options?.registerApprover === false
+      ? () => {}
+      : this.hub.registerExecutionApprover(req => this.promptApproval(req))
 
     const inputIsTty = 'isTTY' in this.io.input && Boolean((this.io.input as { isTTY?: boolean }).isTTY)
     const rl = createInterface({ input: this.io.input, output: this.io.output, terminal: inputIsTty })
@@ -538,16 +587,16 @@ export class EdgeCliController {
       ? `Thinking via ${previewRoute.selected.nodeName}`
       : 'Routing brain turn'
     const spinner = startThinkingSpinner(this.io.output, spinnerLabel, this.style)
-    let streamed = false
+    const turnState = { streamed: false }
     let result
     try {
       result = await this.hub.runBrainTurn({
         prompt: promptText,
         history: this.recentHistory,
         onDelta: (delta) => {
-          if (!streamed) {
+          if (!turnState.streamed) {
             spinner.stop()
-            streamed = true
+            turnState.streamed = true
           }
           this.io.output.write(delta)
         },
@@ -561,7 +610,7 @@ export class EdgeCliController {
       return
     }
 
-    if (streamed) {
+    if (turnState.streamed) {
       this.io.output.write('\n')
     } else if (result.text !== '') {
       this.writeLine(result.text)
@@ -604,25 +653,103 @@ const HELP_TEXT = [
 ].join('\n')
 
 /**
- * Mount the interactive CLI presentation layer and start its REPL after loader settlement
- * when `config.autoStart` is true.
+ * Mount the interactive CLI and/or port-hosted Web CLI presentation layer.
+ * Starts the terminal REPL when `config.autoStart` is true, and starts the HTTP/WebSocket
+ * terminal server when `config.webPort > 0`.
  * @param ctx - Cordis context providing `edgeHub` and optional `agents` / `cmdline`.
  * @param config - validated plugin configuration.
  */
 export function apply(ctx: Context, config: Config): void {
-  if (!config.autoStart) return
-  let disposed = false
+  const enableCli = config.autoStart
+  const enableWeb = config.webPort > 0
+  if (!enableCli && !enableWeb) return
+
+  const lifecycle = { disposed: false }
+  const isDisposed = (): boolean => lifecycle.disposed
+  let webServer: EdgeWebServer | undefined
+  let disposeCombinedApprover: (() => void) | undefined
+
+  const controller = enableCli
+    ? new EdgeCliController(ctx, ctx.edgeHub, {
+      input: process.stdin,
+      output: process.stdout,
+    })
+    : undefined
+
+  if (enableWeb) {
+    const token = (process.env[config.webTokenEnv] ?? process.env.EDGE_HUB_TOKEN ?? '').trim()
+    webServer = new EdgeWebServer(ctx, ctx.edgeHub, {
+      host: config.webHost,
+      port: config.webPort,
+      ...(token === '' ? {} : { token }),
+      title: config.webTitle,
+      createRunner: output => new EdgeCliController(ctx, ctx.edgeHub, {
+        input: createWebDummyInput(),
+        output,
+      }),
+    })
+
+    if (controller !== undefined) {
+      // Both terminal CLI and Web CLI are active: race whichever operator decides first.
+      const wsRef = webServer
+      disposeCombinedApprover = ctx.edgeHub.registerExecutionApprover((req) => {
+        if (wsRef.getAuthenticatedClientCount() === 0) {
+          return controller.promptApproval(req)
+        }
+        return new Promise<boolean>((resolve) => {
+          let settled = false
+          const finish = (approved: boolean, source: 'cli' | 'web') => {
+            if (settled) return
+            settled = true
+            if (source === 'cli') {
+              wsRef.resolveAllPendingApprovals(approved)
+            } else {
+              controller.cancelPendingApproval(approved)
+            }
+            resolve(approved)
+          }
+          void controller.promptApproval(req).then((ok) => {
+            finish(ok, 'cli')
+          })
+          void wsRef.requestApproval(req).then((ok) => {
+            finish(ok, 'web')
+          })
+        })
+      })
+    } else {
+      const wsRef = webServer
+      disposeCombinedApprover = ctx.edgeHub.registerExecutionApprover(req => wsRef.requestApproval(req))
+    }
+  }
+
   ctx.effect(() => () => {
-    disposed = true
+    lifecycle.disposed = true
+    disposeCombinedApprover?.()
+    if (webServer !== undefined) {
+      void webServer.stop()
+    }
   })
-  const controller = new EdgeCliController(ctx, ctx.edgeHub, {
-    input: process.stdin,
-    output: process.stdout,
-  })
+
   void (async () => {
     await ctx.get('loader')?.await()
-    if (disposed) return
-    await controller.runLoop(config.prompt)
-    if (!disposed) ctx.get('appExit')?.(0)
+    if (isDisposed()) return
+
+    if (webServer !== undefined) {
+      try {
+        const info = await webServer.start()
+        const tokenSet = Boolean((process.env[config.webTokenEnv] ?? process.env.EDGE_HUB_TOKEN ?? '').trim())
+        process.stderr.write(
+          `[edge-cli] Web CLI listening on ${info.url} (bind=${info.host}:${info.port}, auth=${tokenSet ? 'token' : 'loopback-open'})\n`,
+        )
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err)
+        process.stderr.write(`[edge-cli] Failed to start Web CLI: ${message}\n`)
+      }
+    }
+
+    if (controller !== undefined && !isDisposed()) {
+      await controller.runLoop(config.prompt, { registerApprover: !enableWeb })
+      if (!isDisposed()) ctx.get('appExit')?.(0)
+    }
   })()
 }
