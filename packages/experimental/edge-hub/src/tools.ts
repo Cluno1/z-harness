@@ -39,6 +39,7 @@ export function createListNodesTool(hub: EdgeHubService): ToolDefinition {
             online: { type: 'boolean', required: true },
             isLocal: { type: 'boolean', required: true },
             capabilities: { type: 'array', items: { type: 'string' }, required: true },
+            allowedRoots: { type: 'array', items: { type: 'string' }, required: true },
           },
         },
       },
@@ -46,7 +47,10 @@ export function createListNodesTool(hub: EdgeHubService): ToolDefinition {
         type: 'text',
         text: nodes.length === 0
           ? 'No edge nodes registered.'
-          : nodes.map(n => `- ${n.name} (${n.id}, ${n.platform}, ${n.online ? 'online' : 'offline'}${n.isLocal ? ', local' : ''}): [${n.capabilities.join(', ')}]`).join('\n'),
+          : nodes.map((n) => {
+            const roots = n.allowedRoots.length === 0 ? '' : `, allowedRoots=[${n.allowedRoots.join(', ')}]`
+            return `- ${n.name} (${n.id}, ${n.platform}, ${n.online ? 'online' : 'offline'}${n.isLocal ? ', local' : ''}): [${n.capabilities.join(', ')}]${roots}`
+          }).join('\n'),
       }],
     },
     execute: args => Promise.resolve(
@@ -57,6 +61,7 @@ export function createListNodesTool(hub: EdgeHubService): ToolDefinition {
         online: n.online,
         isLocal: n.isLocal,
         capabilities: [...n.capabilities],
+        allowedRoots: [...(n.allowedRoots ?? [])],
       })),
     ),
   })
@@ -472,6 +477,159 @@ export function createSendMessageTool(hub: EdgeHubService): ToolDefinition {
         ...(res.messageId === undefined ? {} : { messageId: res.messageId }),
         ...(res.mock === undefined ? {} : { mock: res.mock }),
         ...(res.reason === undefined ? {} : { reason: res.reason }),
+      }
+    },
+  })
+}
+
+/**
+ * Create the `edge_list_dir` tool for listing a whitelisted directory on any local or peer node (`win` / `mac` / `linux`).
+ * @param hub - hub service owning local and peer RPC dispatch.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createListDirTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_list_dir',
+    description: 'List files and subdirectories inside a whitelisted folder on a target machine (e.g. node="win", "mac", "linux", "local", or a node id). Local filesystem calls need no network proxy (egress="none").',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      node: {
+        type: 'string',
+        required: true,
+        description: 'Target machine environment: "local", "win", "mac", "linux", or a specific node id/name from edge_list_nodes.',
+      },
+      path: {
+        type: 'string',
+        required: true,
+        description: 'Directory path on the target node (use "." for its first allowed root, or a path inside allowedRoots).',
+      },
+      egress: {
+        type: 'string',
+        description: 'Proxy requirement metadata (default "none" for local/LAN peer filesystem reads).',
+      },
+      maxEntries: {
+        type: 'number',
+        description: 'Optional maximum number of directory entries to return.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          nodeId: { type: 'string', required: true },
+          nodeName: { type: 'string', required: true },
+          resolvedPath: { type: 'string', required: true },
+          truncated: { type: 'boolean', required: true },
+          entries: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                name: { type: 'string', required: true },
+                kind: { type: 'string', required: true },
+                sizeBytes: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, out) => [{
+        type: 'text',
+        text: [
+          `[${out.nodeName}] ${out.resolvedPath} (${out.entries.length} entries${out.truncated ? ', truncated' : ''}):`,
+          ...out.entries.map(e => e.kind === 'directory'
+            ? `  [dir]  ${e.name}/`
+            : `  [${e.kind}] ${e.name}${e.sizeBytes === undefined ? '' : ` (${e.sizeBytes} B)`}`),
+        ].join('\n'),
+      }],
+    },
+    execute: async (args) => {
+      const res = await hub.listDir({
+        node: args.node,
+        path: args.path,
+        ...(args.maxEntries === undefined ? {} : { maxEntries: args.maxEntries }),
+      })
+      return {
+        nodeId: res.nodeId,
+        nodeName: res.nodeName,
+        resolvedPath: res.resolvedPath,
+        truncated: res.truncated,
+        entries: res.entries.map(e => ({
+          name: e.name,
+          kind: e.kind,
+          ...(e.sizeBytes === undefined ? {} : { sizeBytes: e.sizeBytes }),
+        })),
+      }
+    },
+  })
+}
+
+/**
+ * Create the `edge_read_file` tool for reading a whitelisted UTF-8 text file on any local or peer node (`win` / `mac` / `linux`).
+ * @param hub - hub service owning local and peer RPC dispatch.
+ * @returns tool definition registered on `ctx.tools`.
+ */
+export function createReadFileTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_read_file',
+    description: 'Read a UTF-8 text file inside a whitelisted folder on a target machine (e.g. node="win", "mac", "linux", "local", or a node id).',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      node: {
+        type: 'string',
+        required: true,
+        description: 'Target machine environment: "local", "win", "mac", "linux", or a specific node id/name.',
+      },
+      path: {
+        type: 'string',
+        required: true,
+        description: 'File path inside allowedRoots on the target node.',
+      },
+      egress: {
+        type: 'string',
+        description: 'Proxy requirement metadata (default "none" for local/LAN peer filesystem reads).',
+      },
+      maxBytes: {
+        type: 'number',
+        description: 'Optional maximum bytes to read (defaults to 65536).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          nodeId: { type: 'string', required: true },
+          nodeName: { type: 'string', required: true },
+          resolvedPath: { type: 'string', required: true },
+          content: { type: 'string', required: true },
+          totalBytes: { type: 'number', required: true },
+          truncated: { type: 'boolean', required: true },
+        },
+      },
+      render: (_args, out) => [{
+        type: 'text',
+        text: `[${out.nodeName}] ${out.resolvedPath} (${out.totalBytes} B${out.truncated ? ', truncated' : ''}):\n${out.content}`,
+      }],
+    },
+    execute: async (args) => {
+      const res = await hub.readFile({
+        node: args.node,
+        path: args.path,
+        ...(args.maxBytes === undefined ? {} : { maxBytes: args.maxBytes }),
+      })
+      return {
+        nodeId: res.nodeId,
+        nodeName: res.nodeName,
+        resolvedPath: res.resolvedPath,
+        content: res.content,
+        totalBytes: res.totalBytes,
+        truncated: res.truncated,
       }
     },
   })

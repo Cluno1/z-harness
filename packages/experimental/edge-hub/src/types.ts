@@ -116,6 +116,8 @@ export interface EdgeNodeDescriptor {
   readonly isLocal: boolean
   /** Capabilities currently offered by this node. */
   readonly capabilities: readonly EdgeCapability[]
+  /** Whitelisted local filesystem directories this node exposes to peer read tools. */
+  readonly allowedRoots?: readonly string[]
   /** Communication channels currently hosted on this node. */
   readonly channels: readonly EdgeChannelState[]
   /** Latest latency and load metrics. */
@@ -400,3 +402,53 @@ export interface EdgeSendMessageResult {
   /** Human-readable explanation when confirmation is required or delivery is unavailable. */
   readonly reason?: string
 }
+
+/** One filesystem entry returned by `fs.listDir`. */
+export interface EdgeDirEntry {
+  /** Entry basename. */
+  readonly name: string
+  /** Entry kind. */
+  readonly kind: 'file' | 'directory' | 'other'
+  /** File size in bytes when `kind === 'file'`. */
+  readonly sizeBytes?: number
+}
+
+/** Result of listing a directory on a local or peer node. */
+export interface EdgeListDirResult {
+  /** Node id that executed the directory listing. */
+  readonly nodeId: EdgeNodeId
+  /** Node display name. */
+  readonly nodeName: string
+  /** Resolved path on that node. */
+  readonly resolvedPath: string
+  /** Entries inside the directory, capped by `maxEntries`. */
+  readonly entries: readonly EdgeDirEntry[]
+  /** True when more entries existed than `maxEntries`. */
+  readonly truncated: boolean
+}
+
+/** Result of reading a text file on a local or peer node. */
+export interface EdgeReadFileResult {
+  /** Node id that executed the file read. */
+  readonly nodeId: EdgeNodeId
+  /** Node display name. */
+  readonly nodeName: string
+  /** Resolved file path on that node. */
+  readonly resolvedPath: string
+  /** UTF-8 file text content (possibly truncated at `maxBytes`). */
+  readonly content: string
+  /** Total byte size of the file on disk. */
+  readonly totalBytes: number
+  /** True when the returned content was truncated to `maxBytes`. */
+  readonly truncated: boolean
+}
+
+/** Supported symmetric peer RPC methods executed between equal z-harness nodes. */
+export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile'
+
+/** Handler registered on the hub for dispatching an RPC call to a specific remote peer node. */
+export type EdgePeerRpcInvoker = (
+  method: EdgeRpcMethod,
+  params: Readonly<Record<string, unknown>>,
+  timeoutMs?: number,
+) => Promise<unknown>

@@ -13,12 +13,15 @@ import z from '@deepseek-ai/schemastery'
 import { DEFAULT_PROXY_SCAN_PORTS } from './egress-discovery.ts'
 import { registerLocalNode } from './local-node.ts'
 import { defaultMockLocalChannels, emitMockInboundEvent, registerMockMessaging } from './mock-messaging.ts'
+import { EdgePeerMesh } from './peer-mesh.ts'
 import { EdgeHubService } from './service.ts'
 import {
   createFetchViaEgressTool,
+  createListDirTool,
   createListEgressesTool,
   createListNodesTool,
   createProbeEgressesTool,
+  createReadFileTool,
   createSelectMessageRouteTool,
   createSelectNetworkRouteTool,
   createSendMessageTool,
@@ -27,6 +30,7 @@ import { edgeEgressId, type EdgeChannelKind, type EdgeRiskLevel } from './types.
 
 export { DEFAULT_PROXY_SCAN_PORTS, discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 export { DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, executeFetchViaEgress, probeEgress } from './egress-executor.ts'
+export { DEFAULT_MAX_DIR_ENTRIES, DEFAULT_MAX_READ_BYTES, executeListDir, executeReadFile, resolveAllowedPath } from './fs-executor.ts'
 export { detectEdgePlatform, registerLocalNode, type LocalNodeOptions } from './local-node.ts'
 export {
   defaultMockLocalChannels,
@@ -35,12 +39,16 @@ export {
   registerMockMessaging,
   type MockSentMessage,
 } from './mock-messaging.ts'
+export { EdgePeerMesh, type EdgePeerMeshOptions } from './peer-mesh.ts'
+export { EDGE_PEER_PROTOCOL_VERSION, parsePeerFrame, type PeerFrame, type PeerHelloFrame } from './protocol.ts'
 export { EdgeHubService, type EdgeHubServiceOptions } from './service.ts'
 export {
   createFetchViaEgressTool,
+  createListDirTool,
   createListEgressesTool,
   createListNodesTool,
   createProbeEgressesTool,
+  createReadFileTool,
   createSelectMessageRouteTool,
   createSelectNetworkRouteTool,
   createSendMessageTool,
@@ -57,6 +65,7 @@ export {
   type EdgeChannelId,
   type EdgeChannelKind,
   type EdgeChannelState,
+  type EdgeDirEntry,
   type EdgeEgressDecisionSource,
   type EdgeEgressDescriptor,
   type EdgeEgressId,
@@ -67,13 +76,17 @@ export {
   type EdgeEventId,
   type EdgeFetchRequest,
   type EdgeFetchResult,
+  type EdgeListDirResult,
   type EdgeNodeDescriptor,
   type EdgeNodeId,
   type EdgeNodeMetrics,
   type EdgeNodeSnapshot,
   type EdgeNodeTransport,
+  type EdgePeerRpcInvoker,
   type EdgePlatform,
+  type EdgeReadFileResult,
   type EdgeRiskLevel,
+  type EdgeRpcMethod,
   type EdgeSendMessageRequest,
   type EdgeSendMessageResult,
   type InboundEvent,
@@ -106,6 +119,16 @@ export interface Config {
   proxyScanPorts: number[]
   /** Register mock messaging adapters and sample contacts (`alice`, `bob`) for local testing. */
   enableMockMessaging: boolean
+  /** Whitelisted local directories exposed to peer `edge_list_dir` / `edge_read_file` calls. */
+  allowedRoots: string[]
+  /** TCP port for the symmetric peer WebSocket listener (`0` = disabled). */
+  peerListenPort: number
+  /** Bind address for the peer WebSocket listener. */
+  peerListenHost: string
+  /** Environment variable holding the shared peer authentication token. */
+  peerTokenEnv: string
+  /** Outbound peer WebSocket URLs to connect to symmetrically (e.g. `ws://100.64.0.3:3099`). */
+  peers: string[]
 }
 
 /** Loader configuration schema and defaults. */
@@ -118,6 +141,11 @@ export const Config: z<Partial<Config>, Config> = z.object({
   autoDiscoverEgresses: z.boolean().default(true),
   proxyScanPorts: z.array(z.number().min(1).max(65535)).default([...DEFAULT_PROXY_SCAN_PORTS]),
   enableMockMessaging: z.boolean().default(true),
+  allowedRoots: z.array(z.string()).default([]),
+  peerListenPort: z.number().min(0).max(65535).default(0),
+  peerListenHost: z.string().default('0.0.0.0'),
+  peerTokenEnv: z.string().default('EDGE_HUB_TOKEN'),
+  peers: z.array(z.string()).default([]),
 })
 
 /**
@@ -136,6 +164,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (config.registerLocalNode) {
     const localOptions = {
       ...(config.localNodeName.trim() === '' ? {} : { name: config.localNodeName }),
+      ...(config.allowedRoots.length === 0 ? {} : { allowedRoots: config.allowedRoots }),
       ...(config.enableMockMessaging ? { channels: defaultMockLocalChannels() } : {}),
     }
     ctx.effect(() => registerLocalNode(hub, localOptions))
@@ -149,6 +178,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     await hub.refreshLocalEgresses({ scanPorts: config.proxyScanPorts })
   }
 
+  if (config.peerListenPort > 0 || config.peers.length > 0) {
+    const token = process.env[config.peerTokenEnv]?.trim() ?? ''
+    const mesh = new EdgePeerMesh(hub, {
+      token,
+      ...(config.peerListenPort > 0 ? { listenPort: config.peerListenPort, listenHost: config.peerListenHost } : {}),
+      peers: config.peers,
+    })
+    await mesh.start()
+    ctx.effect(() => () => {
+      void mesh.stop()
+    })
+  }
+
   ctx.inject(['tools'], (toolCtx) => {
     toolCtx.effect(() => toolCtx.tools.register(createListNodesTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createListEgressesTool(hub)))
@@ -157,6 +199,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     toolCtx.effect(() => toolCtx.tools.register(createSelectNetworkRouteTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createSelectMessageRouteTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createSendMessageTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createListDirTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createReadFileTool(hub)))
   })
 
   ctx.inject(['commands'], (cmdCtx) => {

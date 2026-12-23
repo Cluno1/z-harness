@@ -13390,6 +13390,9 @@ importers:
       undici:
         specifier: 8.12.4
         version: 8.12.4
+      ws:
+        specifier: ^8.21.3
+        version: 8.21.3
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: workspace:~
@@ -13400,6 +13403,9 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: workspace:*
         version: link:../../core/tools
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.1
 
   packages/experimental/exec-host:
     dependencies:

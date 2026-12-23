@@ -13,8 +13,12 @@ import { edgeNodeId, type EdgeCapability, type EdgeChannelState, type EdgePlatfo
 export interface LocalNodeOptions {
   /** Override the local node display name (defaults to OS hostname). */
   readonly name?: string
+  /** Override detected platform (useful in tests). */
+  readonly platform?: EdgePlatform
   /** Override advertised capabilities (defaults to local execution and direct network). */
   readonly capabilities?: readonly EdgeCapability[]
+  /** Whitelisted local directories exposed to peer filesystem read tools. */
+  readonly allowedRoots?: readonly string[]
   /** Optional local channels already configured on this machine. */
   readonly channels?: readonly EdgeChannelState[]
 }
@@ -37,14 +41,21 @@ export function detectEdgePlatform(platform: NodeJS.Platform = process.platform)
  * @returns disposer that unregisters the local node.
  */
 export function registerLocalNode(hub: EdgeHubService, options: LocalNodeOptions = {}): () => void {
-  const platform = detectEdgePlatform()
+  const platform = options.platform ?? detectEdgePlatform()
   const host = options.name?.trim() || hostname() || `local-${platform}`
+  const allowedRoots = options.allowedRoots ?? []
+  const baseCaps: readonly EdgeCapability[] = options.capabilities ?? ['exec.local', 'exec.shell', 'net.direct']
+  const capabilities: EdgeCapability[] = [...baseCaps]
+  if (allowedRoots.length > 0 && !capabilities.includes('fs.read')) {
+    capabilities.push('fs.read')
+  }
   return hub.registerNode({
     id: edgeNodeId('local'),
     name: host,
     platform,
     isLocal: true,
-    capabilities: options.capabilities ?? ['exec.local', 'exec.shell', 'net.direct'],
+    capabilities,
+    ...(allowedRoots.length === 0 ? {} : { allowedRoots }),
     channels: options.channels ?? [],
     metrics: { rttMs: 0, load: 0 },
     lastHeartbeatAt: Date.now(),

@@ -9,6 +9,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
+import { executeListDir, executeReadFile } from './fs-executor.ts'
 import type {
   ContactRoute,
   EdgeCapability,
@@ -21,10 +22,13 @@ import type {
   EdgeEgressProbeResult,
   EdgeFetchRequest,
   EdgeFetchResult,
+  EdgeListDirResult,
   EdgeNodeDescriptor,
   EdgeNodeId,
   EdgeNodeMetrics,
   EdgeNodeSnapshot,
+  EdgePeerRpcInvoker,
+  EdgeReadFileResult,
   EdgeRiskLevel,
   EdgeSendMessageRequest,
   EdgeSendMessageResult,
@@ -102,6 +106,7 @@ const PLATFORM_BONUS_MS = 20
  */
 export class EdgeHubService extends Service {
   private readonly nodes = new Map<EdgeNodeId, EdgeNodeDescriptor>()
+  private readonly peerRpcs = new Map<EdgeNodeId, EdgePeerRpcInvoker>()
   private readonly egresses = new Map<EdgeEgressId, EdgeEgressDescriptor>()
   private readonly contacts = new Map<string, ContactRoute>()
   private readonly channelAdapters = new Map<EdgeChannelKind, EdgeChannelAdapter>()
@@ -180,6 +185,119 @@ export class EdgeHubService extends Service {
   getNode(nodeId: EdgeNodeId): EdgeNodeSnapshot | undefined {
     const node = this.nodes.get(nodeId)
     return node === undefined ? undefined : this.toSnapshot(node)
+  }
+
+  /**
+   * Return the local machine node snapshot (carrying an optional peer-facing id).
+   * @returns local node snapshot, or undefined if local registration is disabled.
+   */
+  getLocalNode(): (EdgeNodeSnapshot & { readonly peerNodeId?: string }) | undefined {
+    for (const node of this.nodes.values()) {
+      if (node.isLocal) return this.toSnapshot(node)
+    }
+    return undefined
+  }
+
+  /**
+   * Register a full-duplex RPC invoker for a connected remote peer node.
+   * @param nodeId - remote peer node id.
+   * @param invoker - RPC dispatch callback owned by the transport layer.
+   * @returns disposer that unregisters this invoker.
+   */
+  registerPeerRpc(nodeId: EdgeNodeId, invoker: EdgePeerRpcInvoker): () => void {
+    this.peerRpcs.set(nodeId, invoker)
+    return () => {
+      if (this.peerRpcs.get(nodeId) === invoker) {
+        this.peerRpcs.delete(nodeId)
+      }
+    }
+  }
+
+  /**
+   * Resolve a user/brain node selector (`'local'`, exact `nodeId`, display `name`, or OS platform `'win' | 'mac' | 'linux'`)
+   * to a concrete online node snapshot.
+   * @param selector - node id, display name, or platform name.
+   * @returns matched online node snapshot, or undefined if none matches.
+   */
+  resolveTargetNode(selector: string): EdgeNodeSnapshot | undefined {
+    const key = selector.trim().toLowerCase()
+    const online = this.listNodes({ onlineOnly: true })
+    if (key === '' || key === 'local') {
+      return online.find(n => n.isLocal)
+    }
+    return online.find(n => n.id.toLowerCase() === key)
+      ?? online.find(n => n.name.toLowerCase() === key)
+      ?? online.find(n => n.platform === key && !n.isLocal)
+      ?? online.find(n => n.platform === key)
+  }
+
+  /**
+   * List a directory on either the local machine or any connected peer (`win` / `mac` / `linux`).
+   * Local and remote nodes execute the exact same whitelisted filesystem logic.
+   * @param request - node selector (`local`, node id, name, or platform), directory path, and entry cap.
+   * @returns structured directory listing from the target machine.
+   */
+  async listDir(request: {
+    readonly node: string
+    readonly path: string
+    readonly maxEntries?: number
+  }): Promise<EdgeListDirResult> {
+    const target = this.resolveTargetNode(request.node)
+    if (target === undefined) {
+      throw new Error(`No online node matching "${request.node}"`)
+    }
+    if (target.isLocal) {
+      return executeListDir({
+        nodeId: target.id,
+        nodeName: target.name,
+        path: request.path,
+        allowedRoots: target.allowedRoots ?? [],
+        ...(request.maxEntries === undefined ? {} : { maxEntries: request.maxEntries }),
+      })
+    }
+    const rpc = this.peerRpcs.get(target.id)
+    if (rpc === undefined) {
+      throw new Error(`Node "${target.name}" (${target.id}) has no active peer RPC channel`)
+    }
+    const raw = await rpc('fs.listDir', {
+      path: request.path,
+      ...(request.maxEntries === undefined ? {} : { maxEntries: request.maxEntries }),
+    })
+    return raw as EdgeListDirResult
+  }
+
+  /**
+   * Read a UTF-8 text file on either the local machine or any connected peer (`win` / `mac` / `linux`).
+   * @param request - node selector (`local`, node id, name, or platform), file path, and byte cap.
+   * @returns structured file content from the target machine.
+   */
+  async readFile(request: {
+    readonly node: string
+    readonly path: string
+    readonly maxBytes?: number
+  }): Promise<EdgeReadFileResult> {
+    const target = this.resolveTargetNode(request.node)
+    if (target === undefined) {
+      throw new Error(`No online node matching "${request.node}"`)
+    }
+    if (target.isLocal) {
+      return executeReadFile({
+        nodeId: target.id,
+        nodeName: target.name,
+        path: request.path,
+        allowedRoots: target.allowedRoots ?? [],
+        ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
+      })
+    }
+    const rpc = this.peerRpcs.get(target.id)
+    if (rpc === undefined) {
+      throw new Error(`Node "${target.name}" (${target.id}) has no active peer RPC channel`)
+    }
+    const raw = await rpc('fs.readFile', {
+      path: request.path,
+      ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
+    })
+    return raw as EdgeReadFileResult
   }
 
   /**
@@ -574,6 +692,15 @@ export class EdgeHubService extends Service {
       this.recentEvents.splice(0, this.recentEvents.length - this.options.maxRecentEvents)
     }
     this.ctx.emit('edge-hub/inbound-event', event)
+  }
+
+  /**
+   * Subscribe to cross-node inbound events emitted on this hub.
+   * @param listener - callback invoked for each inbound event.
+   * @returns disposer that removes the listener.
+   */
+  onInboundEvent(listener: (event: InboundEvent) => void): () => void {
+    return this.ctx.on('edge-hub/inbound-event', listener)
   }
 
   /**

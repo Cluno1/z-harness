@@ -229,7 +229,8 @@ export class EdgeCliController {
         return
       }
       for (const n of nodes) {
-        this.writeLine(`  ${n.name} (${n.id}, ${n.platform}, ${n.online ? 'online' : 'offline'}) [${n.capabilities.join(', ')}]`)
+        const roots = n.allowedRoots && n.allowedRoots.length > 0 ? ` roots=[${n.allowedRoots.join(', ')}]` : ''
+        this.writeLine(`  ${n.name} (${n.id}, ${n.platform}, ${n.online ? 'online' : 'offline'}) [${n.capabilities.join(', ')}]${roots}`)
       }
       return
     }
