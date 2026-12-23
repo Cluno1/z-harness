@@ -585,7 +585,13 @@ export type EdgeBrainExecutor = (request: {
 }) => Promise<{ readonly text: string; readonly model?: string }>
 
 /** Supported symmetric peer RPC methods executed between equal z-harness nodes. */
-export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'fs.writeFile' | 'brain.runTurn' | 'shell.exec'
+export type EdgeRpcMethod =
+  | 'fs.listDir'
+  | 'fs.readFile'
+  | 'fs.writeFile'
+  | 'brain.runTurn'
+  | 'shell.exec'
+  | 'gate.requestApproval'
 
 /** Options for invoking a remote peer RPC over the network substrate. */
 export interface EdgePeerRpcCallOptions {
@@ -837,6 +843,10 @@ export interface ExecutionGatewayPolicy {
   readonly denyList: readonly string[]
   /** When true (default), dangerous commands/paths always pause for human confirmation even under `full-allow`. */
   readonly dangerGuard: boolean
+  /** Trusted node names/ids (or `'*'`) allowed to receive delegated approval prompts when no local approver is active. */
+  readonly approvalAllowNodes: readonly string[]
+  /** Node names/ids unconditionally blocked from receiving delegated approval prompts (overrides `approvalAllowNodes`). */
+  readonly approvalDenyNodes: readonly string[]
 }
 
 /** Action descriptor evaluated by a machine's local {@link ExecutionGateway}. */
@@ -847,8 +857,10 @@ export interface ExecutionGateRequest {
   readonly targetPath: string
   /** Shell command text when `kind === 'shell.exec'`. */
   readonly command?: string
-  /** Optional originating peer node id (`'local'` for local origin). */
+  /** Optional originating peer node id or name (`'local'` for local origin). */
   readonly originNodeId?: string
+  /** Target machine name where the action will execute (populated for cross-node delegated approval prompts). */
+  readonly targetNodeName?: string
 }
 
 /** Outcome returned by {@link ExecutionGateway.authorize}. */

@@ -568,8 +568,10 @@ export class EdgeCliController {
     if (action === 'status' || action === 'show') {
       const p = this.hub.executionGateway.getPolicy()
       this.writeLine(`Execution Gateway: mode=${p.mode}, dangerGuard=${p.dangerGuard ? 'on' : 'off'}`)
-      this.writeLine(`  allowList: [${p.allowList.join(', ')}]`)
-      this.writeLine(`  denyList:  [${p.denyList.join(', ')}]`)
+      this.writeLine(`  allowList:          [${p.allowList.join(', ')}]`)
+      this.writeLine(`  denyList:           [${p.denyList.join(', ')}]`)
+      this.writeLine(`  approvalAllowNodes: [${p.approvalAllowNodes.join(', ')}]`)
+      this.writeLine(`  approvalDenyNodes:  [${p.approvalDenyNodes.join(', ')}]`)
       return
     }
 

@@ -1053,6 +1053,25 @@ export class EdgePeerMesh {
           originNodeId,
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
         })
+      } else if (req.method === 'gate.requestApproval') {
+        const kind = req.params.kind === 'shell.exec' ? 'shell.exec' : 'fs.writeFile'
+        const targetPath = typeof req.params.targetPath === 'string' ? req.params.targetPath : ''
+        const command = typeof req.params.command === 'string' ? req.params.command : undefined
+        const originNodeId = typeof req.params.originNodeId === 'string' ? req.params.originNodeId : undefined
+        const targetNodeName = typeof req.params.targetNodeName === 'string' ? req.params.targetNodeName : undefined
+        const dangerous = req.params.dangerous === true
+        const dangerRule = typeof req.params.dangerRule === 'string' ? req.params.dangerRule : undefined
+        const reason = typeof req.params.reason === 'string' ? req.params.reason : 'Delegated approval required'
+        result = await this.hub.handleDelegatedApprovalRequest({
+          kind,
+          targetPath,
+          ...(command === undefined ? {} : { command }),
+          ...(originNodeId === undefined ? {} : { originNodeId }),
+          ...(targetNodeName === undefined ? {} : { targetNodeName }),
+          dangerous,
+          ...(dangerRule === undefined ? {} : { dangerRule }),
+          reason,
+        })
       } else {
         const prompt = typeof req.params.prompt === 'string' ? req.params.prompt : ''
         const model = typeof req.params.model === 'string' ? req.params.model : undefined

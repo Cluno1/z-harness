@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-shell'
 import { selectBrainRoute } from './brain-router.ts'
 import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
-import { ExecutionGateway } from './execution-gateway.ts'
+import { ExecutionGateway, resolveApprovalDelegates } from './execution-gateway.ts'
 import { executeListDir, executeReadFile, executeWriteFile, resolveAllowedPath } from './fs-executor.ts'
 import { NetworkSubstrate } from './network-substrate.ts'
 import { deriveMountRoots, parseVfsPath, ReactiveVfsTree, resolveMountTarget } from './vfs-tree.ts'
@@ -178,6 +178,57 @@ export class EdgeHubService extends Service {
     this.options = options
     this.now = options.now ?? (() => Date.now())
     this.executionGateway = new ExecutionGateway(options.executionPolicy)
+    this.executionGateway.registerRemoteApprovalDelegate(req => this.delegateApprovalToPeers(req))
+  }
+
+  /**
+   * Handle an incoming `gate.requestApproval` RPC delegated from another trusted peer node.
+   * Only consults this node's local human approver (Web CLI modal or terminal prompt); never re-delegates.
+   * @param request - approval payload from the target node.
+   * @returns approval decision from this node's local operator (fail-closed `false` if none active).
+   */
+  async handleDelegatedApprovalRequest(
+    request: Parameters<ExecutionApprover>[0],
+  ): Promise<{ readonly approved: boolean }> {
+    const approved = await this.executionGateway.requestLocalApproval(request)
+    return { approved }
+  }
+
+  private async delegateApprovalToPeers(request: Parameters<ExecutionApprover>[0]): Promise<boolean> {
+    const policy = this.executionGateway.getPolicy()
+    const candidates = resolveApprovalDelegates(
+      this.listNodes(),
+      policy.approvalAllowNodes,
+      policy.approvalDenyNodes,
+      request.originNodeId,
+    )
+    if (candidates.length === 0) return false
+    const localName = this.getLocalNode()?.name ?? 'local'
+    for (const candidate of candidates) {
+      try {
+        const raw = await this.network.callPeer(
+          candidate.id,
+          'gate.requestApproval',
+          {
+            kind: request.kind,
+            targetPath: request.targetPath,
+            ...(request.command === undefined ? {} : { command: request.command }),
+            ...(request.originNodeId === undefined ? {} : { originNodeId: request.originNodeId }),
+            targetNodeName: request.targetNodeName ?? localName,
+            dangerous: request.dangerous,
+            ...(request.dangerRule === undefined ? {} : { dangerRule: request.dangerRule }),
+            reason: request.reason,
+          },
+          { taskProfile: 'rpc', timeoutMs: 60_000 },
+        )
+        const outcome = raw as { readonly approved?: boolean } | undefined
+        if (outcome?.approved === true) return true
+        return false
+      } catch {
+        // Delegate peer unreachable or timed out; try next eligible trusted delegate.
+      }
+    }
+    return false
   }
 
   /**
@@ -547,6 +598,7 @@ export class EdgeHubService extends Service {
       kind: 'fs.writeFile',
       targetPath: request.path,
       originNodeId: request.originNodeId ?? 'local',
+      targetNodeName: local.name,
     })
     if (!decision.allowed) {
       throw new Error(`[execution-gateway:${decision.status}] ${decision.reason}`)
@@ -603,7 +655,7 @@ export class EdgeHubService extends Service {
         originNodeId: localName,
         ...(request.append === undefined ? {} : { append: request.append }),
       },
-      { taskProfile: 'bulk' },
+      { taskProfile: 'bulk', timeoutMs: 70_000 },
     )
     const outcome = raw as EdgeWriteFileResult
     return { vpath: canonicalVpath, nodeName: outcome.nodeName, bytesWritten: outcome.bytesWritten }
@@ -631,6 +683,7 @@ export class EdgeHubService extends Service {
       targetPath: request.workdir,
       command: request.command,
       originNodeId: request.originNodeId ?? 'local',
+      targetNodeName: local.name,
     })
     if (!decision.allowed) {
       throw new Error(`[execution-gateway:${decision.status}] ${decision.reason}`)
@@ -704,7 +757,7 @@ export class EdgeHubService extends Service {
       },
       {
         taskProfile: 'rpc',
-        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs + 5_000 }),
+        timeoutMs: Math.max((request.timeoutMs ?? 15_000) + 60_000, 70_000),
       },
     )
     const outcome = raw as Omit<EdgeVfsExecResult, 'vpath'>

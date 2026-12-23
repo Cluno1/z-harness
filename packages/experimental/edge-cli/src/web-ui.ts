@@ -607,11 +607,13 @@ export function renderWebCliHtml(options: WebCliHtmlOptions): string {
     approvalTitle.textContent = isDanger
       ? 'HIGH-RISK OPERATION (Danger Guard)'
       : 'Execution Approval Required';
-    const lines = [
+    const lines = [];
+    if (req.targetNodeName) lines.push('Node:    ' + req.targetNodeName);
+    lines.push(
       'Origin:  ' + (req.originNodeId || 'local'),
       'Action:  ' + (req.kind || '-'),
       'Target:  ' + (req.targetPath || '-')
-    ];
+    );
     if (req.command) lines.push('Command: ' + req.command);
     if (req.dangerRule) lines.push('Rule:    ' + req.dangerRule);
     lines.push('Reason:  ' + (req.reason || 'Confirmation required'));

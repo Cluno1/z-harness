@@ -57,6 +57,8 @@ export {
   DEFAULT_EXEC_DENY_LIST,
   detectDangerousOperation,
   ExecutionGateway,
+  resolveApprovalDelegates,
+  type ApprovalDelegateCandidate,
 } from './execution-gateway.ts'
 export {
   DEFAULT_MAX_DIR_ENTRIES,
@@ -260,6 +262,10 @@ export interface Config {
   execDenyList: string[]
   /** When true, dangerous commands/paths always pause for human confirmation even under `full-allow`. */
   execDangerGuard: boolean
+  /** Trusted node names/ids (or `'*'`) allowed to receive delegated approval prompts when no local approver is active. */
+  execApprovalAllowNodes: string[]
+  /** Node names/ids unconditionally blocked from receiving delegated approval prompts (overrides `execApprovalAllowNodes`). */
+  execApprovalDenyNodes: string[]
 }
 
 /** Loader configuration schema and defaults. */
@@ -301,6 +307,8 @@ export const Config: z<Partial<Config>, Config> = z.object({
   execAllowList: z.array(z.string()).default([...DEFAULT_EXEC_ALLOW_LIST]),
   execDenyList: z.array(z.string()).default([...DEFAULT_EXEC_DENY_LIST]),
   execDangerGuard: z.boolean().default(true),
+  execApprovalAllowNodes: z.array(z.string()).default([]),
+  execApprovalDenyNodes: z.array(z.string()).default([]),
 })
 
 /**
@@ -319,6 +327,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       allowList: config.execAllowList,
       denyList: config.execDenyList,
       dangerGuard: config.execDangerGuard,
+      approvalAllowNodes: config.execApprovalAllowNodes,
+      approvalDenyNodes: config.execApprovalDenyNodes,
     },
   })
 

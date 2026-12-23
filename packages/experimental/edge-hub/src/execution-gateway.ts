@@ -23,6 +23,60 @@ import type {
   ExecutionPolicyMode,
 } from './types.ts'
 
+/** Minimal peer node identity evaluated by {@link resolveApprovalDelegates}. */
+export interface ApprovalDelegateCandidate {
+  readonly id: string
+  readonly name: string
+  readonly isLocal: boolean
+  readonly online: boolean
+}
+
+function matchesNodeSelector(node: ApprovalDelegateCandidate, selectors: readonly string[]): boolean {
+  const idLower = node.id.toLowerCase()
+  const nameLower = node.name.toLowerCase()
+  for (const raw of selectors) {
+    const token = raw.trim().toLowerCase()
+    if (token === '') continue
+    if (token === '*' || token === idLower || token === nameLower) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Filter and rank online remote peers eligible to receive a delegated approval prompt.
+ * Deny-list entries unconditionally override allow-list entries (`deny > allow`), and
+ * the originating node of the request (when eligible) is placed first.
+ * @param nodes - all known nodes from the hub.
+ * @param allowNodes - configured `approvalAllowNodes` allowlist (empty = no delegation).
+ * @param denyNodes - configured `approvalDenyNodes` denylist (always wins over allowlist).
+ * @param preferredOrigin - optional `originNodeId` (id or name) prioritized when eligible.
+ * @returns ordered list of eligible remote peer candidates.
+ */
+export function resolveApprovalDelegates<T extends ApprovalDelegateCandidate>(
+  nodes: readonly T[],
+  allowNodes: readonly string[],
+  denyNodes: readonly string[],
+  preferredOrigin?: string,
+): readonly T[] {
+  if (allowNodes.length === 0) return []
+  const eligible = nodes.filter((node) => {
+    if (node.isLocal || !node.online) return false
+    if (matchesNodeSelector(node, denyNodes)) return false
+    return matchesNodeSelector(node, allowNodes)
+  })
+  const preferredKey = preferredOrigin?.trim().toLowerCase()
+  return [...eligible].sort((a, b) => {
+    if (preferredKey !== undefined && preferredKey !== '') {
+      const aMatch = a.id.toLowerCase() === preferredKey || a.name.toLowerCase() === preferredKey
+      const bMatch = b.id.toLowerCase() === preferredKey || b.name.toLowerCase() === preferredKey
+      if (aMatch !== bMatch) return aMatch ? -1 : 1
+    }
+    return a.name.localeCompare(b.name)
+  })
+}
+
 /** Default safe read-only command prefixes permitted under `allow-list` mode. */
 export const DEFAULT_EXEC_ALLOW_LIST: readonly string[] = [
   'ls',
@@ -123,6 +177,7 @@ export function detectDangerousOperation(
 export class ExecutionGateway {
   private policy: ExecutionGatewayPolicy
   private approver: ExecutionApprover | undefined
+  private remoteDelegate: ExecutionApprover | undefined
 
   constructor(initialPolicy?: Partial<ExecutionGatewayPolicy>) {
     this.policy = {
@@ -130,6 +185,8 @@ export class ExecutionGateway {
       allowList: initialPolicy?.allowList ?? [...DEFAULT_EXEC_ALLOW_LIST],
       denyList: initialPolicy?.denyList ?? [...DEFAULT_EXEC_DENY_LIST],
       dangerGuard: initialPolicy?.dangerGuard ?? true,
+      approvalAllowNodes: initialPolicy?.approvalAllowNodes ?? [],
+      approvalDenyNodes: initialPolicy?.approvalDenyNodes ?? [],
     }
   }
 
@@ -148,6 +205,8 @@ export class ExecutionGateway {
       allowList: patch.allowList ?? this.policy.allowList,
       denyList: patch.denyList ?? this.policy.denyList,
       dangerGuard: patch.dangerGuard ?? this.policy.dangerGuard,
+      approvalAllowNodes: patch.approvalAllowNodes ?? this.policy.approvalAllowNodes,
+      approvalDenyNodes: patch.approvalDenyNodes ?? this.policy.approvalDenyNodes,
     }
   }
 
@@ -171,6 +230,36 @@ export class ExecutionGateway {
       if (this.approver === approver) {
         this.approver = undefined
       }
+    }
+  }
+
+  /**
+   * Register a cross-node approval delegate consulted only when no local approver is mounted
+   * and `policy.approvalAllowNodes` permits delegation.
+   * @param delegate - async delegate callback returning true to allow or false to reject.
+   * @returns disposer that unregisters this delegate.
+   */
+  registerRemoteApprovalDelegate(delegate: ExecutionApprover): () => void {
+    this.remoteDelegate = delegate
+    return () => {
+      if (this.remoteDelegate === delegate) {
+        this.remoteDelegate = undefined
+      }
+    }
+  }
+
+  /**
+   * Ask ONLY the locally mounted human approver (used when handling an incoming delegated
+   * approval request from another trusted peer). Fails closed (`false`) if no local approver exists.
+   * @param request - approval payload including `targetNodeName` and `reason`.
+   * @returns true if the local human operator approved once, false otherwise.
+   */
+  async requestLocalApproval(request: Parameters<ExecutionApprover>[0]): Promise<boolean> {
+    if (this.approver === undefined) return false
+    try {
+      return await this.approver(request)
+    } catch {
+      return false
     }
   }
 
@@ -250,12 +339,16 @@ export class ExecutionGateway {
       return initial
     }
 
-    if (this.approver === undefined) {
+    const activeApprover = this.approver
+      ?? (this.policy.approvalAllowNodes.length > 0 ? this.remoteDelegate : undefined)
+    const approverLabel = this.approver !== undefined ? 'local operator' : 'delegated operator'
+
+    if (activeApprover === undefined) {
       return initial
     }
 
     try {
-      const approved = await this.approver({
+      const approved = await activeApprover({
         ...request,
         dangerous: initial.dangerous,
         ...(initial.dangerRule === undefined ? {} : { dangerRule: initial.dangerRule }),
@@ -267,7 +360,7 @@ export class ExecutionGateway {
           status: 'allowed',
           dangerous: initial.dangerous,
           ...(initial.dangerRule === undefined ? {} : { dangerRule: initial.dangerRule }),
-          reason: `Approved by local operator (${initial.reason})`,
+          reason: `Approved by ${approverLabel} (${initial.reason})`,
         }
       }
       return {
@@ -275,7 +368,7 @@ export class ExecutionGateway {
         status: 'denied',
         dangerous: initial.dangerous,
         ...(initial.dangerRule === undefined ? {} : { dangerRule: initial.dangerRule }),
-        reason: `Rejected by local operator (${initial.reason})`,
+        reason: `Rejected by ${approverLabel} (${initial.reason})`,
       }
     } catch (err: unknown) {
       return {
@@ -283,7 +376,7 @@ export class ExecutionGateway {
         status: 'denied',
         dangerous: initial.dangerous,
         ...(initial.dangerRule === undefined ? {} : { dangerRule: initial.dangerRule }),
-        reason: `Local approver failed closed: ${err instanceof Error ? err.message : String(err)}`,
+        reason: `Approver (${approverLabel}) failed closed: ${err instanceof Error ? err.message : String(err)}`,
       }
     }
   }

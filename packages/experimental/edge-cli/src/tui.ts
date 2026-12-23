@@ -122,6 +122,7 @@ export function renderApprovalBox(
     readonly targetPath: string
     readonly command?: string
     readonly originNodeId?: string
+    readonly targetNodeName?: string
     readonly dangerous: boolean
     readonly dangerRule?: string
     readonly reason: string
@@ -135,6 +136,7 @@ export function renderApprovalBox(
   const lines = [
     accent('┌──────────────────────────────────────────────────────────────────┐'),
     `${accent('│')} ${style.bold(accent(title))}`,
+    ...(request.targetNodeName !== undefined ? [`${accent('│')} ${style.dim('Node:')}    ${style.bold(request.targetNodeName)}`] : []),
     `${accent('│')} ${style.dim('Origin:')}  ${request.originNodeId ?? 'local'}   ${style.dim('Action:')} ${request.kind}`,
     `${accent('│')} ${style.dim('Target:')}  ${request.targetPath}`,
     ...(request.command !== undefined ? [`${accent('│')} ${style.dim('Command:')} ${style.bold(request.command)}`] : []),

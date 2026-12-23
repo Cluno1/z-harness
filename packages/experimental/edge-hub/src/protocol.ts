@@ -206,7 +206,8 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
           && rec.method !== 'fs.readFile'
           && rec.method !== 'fs.writeFile'
           && rec.method !== 'brain.runTurn'
-          && rec.method !== 'shell.exec')
+          && rec.method !== 'shell.exec'
+          && rec.method !== 'gate.requestApproval')
         || typeof rec.params !== 'object'
         || rec.params === null
       ) {
