@@ -33,7 +33,8 @@ export async function resolveAllowedPath(
   }
 
   const canonicalRoots = await Promise.all(
-    allowedRoots.map(async (root) => {
+    allowedRoots.map(async (rawRoot) => {
+      const root = stripAllowedRootAlias(rawRoot)
       try {
         return await realpath(resolve(root))
       } catch (_err: unknown) {
@@ -67,6 +68,11 @@ export async function resolveAllowedPath(
   }
 
   return realTarget
+}
+
+function stripAllowedRootAlias(raw: string): string {
+  const eqIndex = raw.indexOf('=')
+  return eqIndex > 0 ? raw.slice(eqIndex + 1).trim() : raw.trim()
 }
 
 /**

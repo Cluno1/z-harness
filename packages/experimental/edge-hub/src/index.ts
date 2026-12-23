@@ -26,6 +26,9 @@ import {
   createSelectMessageRouteTool,
   createSelectNetworkRouteTool,
   createSendMessageTool,
+  createVfsExecTool,
+  createVfsListTool,
+  createVfsReadTool,
 } from './tools.ts'
 import {
   edgeEgressId,
@@ -92,7 +95,20 @@ export {
   createSelectMessageRouteTool,
   createSelectNetworkRouteTool,
   createSendMessageTool,
+  createVfsExecTool,
+  createVfsListTool,
+  createVfsReadTool,
 } from './tools.ts'
+export {
+  deriveMountRoots,
+  diffVfsMaps,
+  normalizeVfsPath,
+  parseVfsPath,
+  ReactiveVfsTree,
+  resolveMountTarget,
+  VFS_SYS_FILES,
+  type ParsedVfsPath,
+} from './vfs-tree.ts'
 export {
   edgeChannelId,
   edgeEgressId,
@@ -132,6 +148,7 @@ export {
   type EdgeLinkSecurity,
   type EdgeLinkTransportKind,
   type EdgeListDirResult,
+  type EdgeMountRoot,
   type EdgeNodeDescriptor,
   type EdgeNodeId,
   type EdgeNodeMetrics,
@@ -147,6 +164,11 @@ export {
   type EdgeSendMessageRequest,
   type EdgeSendMessageResult,
   type EdgeTaskProfile,
+  type EdgeVfsEntry,
+  type EdgeVfsExecRequest,
+  type EdgeVfsExecResult,
+  type EdgeVfsListResult,
+  type EdgeVfsReadResult,
   type InboundEvent,
   type MessageRouteCandidate,
   type MessageRouteDecision,
@@ -157,6 +179,10 @@ export {
   type NetworkRouteCandidate,
   type NetworkRouteDecision,
   type NetworkRouteRequest,
+  type VfsNodeKind,
+  type VfsPatchOp,
+  type VfsTreeNode,
+  type VfsWatchListener,
 } from './types.ts'
 
 /** Cordis plugin name. */
@@ -321,6 +347,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     toolCtx.effect(() => toolCtx.tools.register(createSendMessageTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createListDirTool(hub)))
     toolCtx.effect(() => toolCtx.tools.register(createReadFileTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createVfsListTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createVfsReadTool(hub)))
+    toolCtx.effect(() => toolCtx.tools.register(createVfsExecTool(hub)))
   })
 
   ctx.inject(['commands'], (cmdCtx) => {

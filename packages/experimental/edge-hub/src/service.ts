@@ -7,11 +7,13 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-shell'
 import { selectBrainRoute } from './brain-router.ts'
 import { discoverLocalEgresses, type DiscoverLocalEgressOptions } from './egress-discovery.ts'
 import { executeFetchViaEgress, probeEgress } from './egress-executor.ts'
-import { executeListDir, executeReadFile } from './fs-executor.ts'
+import { executeListDir, executeReadFile, resolveAllowedPath } from './fs-executor.ts'
 import { NetworkSubstrate } from './network-substrate.ts'
+import { deriveMountRoots, parseVfsPath, ReactiveVfsTree, resolveMountTarget } from './vfs-tree.ts'
 import type {
   BrainRouteDecision,
   BrainRouteRequest,
@@ -43,6 +45,11 @@ import type {
   EdgeRiskLevel,
   EdgeSendMessageRequest,
   EdgeSendMessageResult,
+  EdgeVfsEntry,
+  EdgeVfsExecRequest,
+  EdgeVfsExecResult,
+  EdgeVfsListResult,
+  EdgeVfsReadResult,
   InboundEvent,
   MessageRouteCandidate,
   MessageRouteDecision,
@@ -50,6 +57,7 @@ import type {
   NetworkRouteCandidate,
   NetworkRouteDecision,
   NetworkRouteRequest,
+  VfsPatchOp,
 } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -96,6 +104,13 @@ declare module '@deepseek-ai/cordis' {
      * @param result - structured brain turn result including node, model, and failovers tried.
      */
     'edge-hub/brain-routed'(result: BrainTurnResult): void
+
+    /**
+     * Emitted whenever the reactive top-level VFS mount skeleton changes (`add` / `remove` / `update`).
+     * @mode emit
+     * @param patches - minimal incremental VNode patches applied to the virtual mount tree.
+     */
+    'edge-hub/vfs-changed'(patches: readonly VfsPatchOp[]): void
   }
 }
 
@@ -133,6 +148,8 @@ const PLATFORM_BONUS_MS = 20
 export class EdgeHubService extends Service {
   /** Shared network substrate managing multi-path peer links, RTT, security floor, and hysteresis. */
   readonly network: NetworkSubstrate = new NetworkSubstrate()
+  /** Vue-inspired reactive top-level VFS mount skeleton with minimal diffing and watchers. */
+  readonly vfs: ReactiveVfsTree = new ReactiveVfsTree()
   private readonly nodes = new Map<EdgeNodeId, EdgeNodeDescriptor>()
   private readonly egresses = new Map<EdgeEgressId, EdgeEgressDescriptor>()
   private readonly contacts = new Map<string, ContactRoute>()
@@ -161,11 +178,13 @@ export class EdgeHubService extends Service {
     const existed = this.nodes.has(descriptor.id)
     this.nodes.set(descriptor.id, descriptor)
     this.ctx.emit('edge-hub/node-changed', this.toSnapshot(descriptor), existed ? 'updated' : 'registered')
+    this.reconcileVfsTree()
     return () => {
       const current = this.nodes.get(descriptor.id)
       if (current === undefined) return
       this.nodes.delete(descriptor.id)
       this.ctx.emit('edge-hub/node-changed', { ...current, online: false }, 'unregistered')
+      this.reconcileVfsTree()
     }
   }
 
@@ -357,6 +376,223 @@ export class EdgeHubService extends Service {
       { taskProfile: 'bulk' },
     )
     return raw as EdgeReadFileResult
+  }
+
+  /**
+   * List any unified virtual path across the Single System Image:
+   * - `/` lists `/sys` and all online mounted machines;
+   * - `/sys` lists virtual status files (`nodes`, `links`, `brains`);
+   * - `/<node>` lists that node's whitelisted mount roots (or directly lists its single root);
+   * - `/<node>/<alias>/...` lazily resolves the physical directory over the Network Substrate.
+   * @param rawPath - canonical or relative virtual path (defaults to `'/'`).
+   * @param options - optional entry cap.
+   * @returns structured unified VFS directory listing.
+   */
+  async vfsList(rawPath: string = '/', options: { readonly maxEntries?: number } = {}): Promise<EdgeVfsListResult> {
+    const parsed = parseVfsPath(rawPath)
+    if (parsed.kind === 'root') {
+      this.reconcileVfsTree()
+      const snap = this.vfs.getSnapshot()
+      const entries: EdgeVfsEntry[] = (snap.children ?? []).map(c => ({
+        name: c.name,
+        vpath: c.vpath,
+        kind: c.kind,
+      }))
+      return { vpath: '/', entries, truncated: false }
+    }
+
+    if (parsed.kind === 'sys') {
+      const entries: EdgeVfsEntry[] = [
+        { name: 'nodes', vpath: '/sys/nodes', kind: 'sys-file' },
+        { name: 'links', vpath: '/sys/links', kind: 'sys-file' },
+        { name: 'brains', vpath: '/sys/brains', kind: 'sys-file' },
+      ]
+      return { vpath: '/sys', entries, truncated: false }
+    }
+
+    if (parsed.kind === 'sys-file') {
+      throw new Error(`"${parsed.vpath}" is a virtual file; use vfsRead instead of vfsList`)
+    }
+
+    const target = this.resolveTargetNode(parsed.nodeSelector)
+    if (target === undefined) {
+      throw new Error(`No online node matching virtual path segment "/${parsed.nodeSelector}"`)
+    }
+
+    const mounts = deriveMountRoots(target.allowedRoots)
+    if (parsed.segments.length === 0) {
+      if (mounts.length === 0) {
+        return { vpath: `/${target.name}`, nodeName: target.name, entries: [], truncated: false }
+      }
+      const entries: EdgeVfsEntry[] = mounts.map(m => ({
+        name: m.alias,
+        vpath: `/${target.name}/${m.alias}`,
+        kind: 'mount',
+      }))
+      return { vpath: `/${target.name}`, nodeName: target.name, entries, truncated: false }
+    }
+
+    const resolved = resolveMountTarget(target.allowedRoots, parsed.segments)
+    if (resolved === undefined) {
+      const available = mounts.map(m => m.alias).join(', ') || '(none)'
+      throw new Error(`Unknown mount "${parsed.segments[0]}" on node "${target.name}". Mounted roots: ${available}`)
+    }
+
+    const remotePath = joinRemoteMountPath(resolved.mount.path, resolved.relativePath)
+    const listing = await this.listDir({
+      node: target.id,
+      path: remotePath,
+      ...(options.maxEntries === undefined ? {} : { maxEntries: options.maxEntries }),
+    })
+
+    const baseVpath = resolved.relativePath === '.'
+      ? `/${target.name}/${resolved.mount.alias}`
+      : `/${target.name}/${resolved.mount.alias}/${resolved.relativePath}`
+
+    const entries: EdgeVfsEntry[] = listing.entries.map(e => ({
+      name: e.name,
+      vpath: `${baseVpath}/${e.name}`,
+      kind: e.kind,
+      ...(e.sizeBytes === undefined ? {} : { sizeBytes: e.sizeBytes }),
+    }))
+    return {
+      vpath: baseVpath,
+      nodeName: target.name,
+      entries,
+      truncated: listing.truncated,
+    }
+  }
+
+  /**
+   * Read a file or virtual `/sys/*` status node via its unified virtual path.
+   * @param rawPath - virtual path (e.g. `/sys/brains`, `/win/Desktop/plan.txt`, `/local/README.md`).
+   * @param options - optional maximum UTF-8 bytes to read.
+   * @returns structured file content.
+   */
+  async vfsRead(rawPath: string, options: { readonly maxBytes?: number } = {}): Promise<EdgeVfsReadResult> {
+    const parsed = parseVfsPath(rawPath)
+    if (parsed.kind === 'root' || parsed.kind === 'sys') {
+      throw new Error(`"${parsed.vpath}" is a virtual directory; use vfsList instead of vfsRead`)
+    }
+
+    if (parsed.kind === 'sys-file') {
+      const content = this.renderSysVirtualFile(parsed.name)
+      const totalBytes = Buffer.byteLength(content, 'utf8')
+      return { vpath: parsed.vpath, content, totalBytes, truncated: false }
+    }
+
+    const target = this.resolveTargetNode(parsed.nodeSelector)
+    if (target === undefined) {
+      throw new Error(`No online node matching virtual path segment "/${parsed.nodeSelector}"`)
+    }
+
+    const resolved = resolveMountTarget(target.allowedRoots, parsed.segments)
+    if (resolved === undefined || resolved.relativePath === '.') {
+      throw new Error(`Virtual path "${parsed.vpath}" does not point to a file inside a mounted root on "${target.name}"`)
+    }
+
+    const remotePath = joinRemoteMountPath(resolved.mount.path, resolved.relativePath)
+    const file = await this.readFile({
+      node: target.id,
+      path: remotePath,
+      ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    })
+
+    return {
+      vpath: `/${target.name}/${resolved.mount.alias}/${resolved.relativePath}`,
+      nodeName: target.name,
+      content: file.content,
+      totalBytes: file.totalBytes,
+      truncated: file.truncated,
+    }
+  }
+
+  /**
+   * Execute a command locally through this machine's mounted `ctx.shell` (inheriting OS-level
+   * Seatbelt / bwrap / Landlock / Windows ACL sandboxing) after verifying `workdir` is inside `allowedRoots`.
+   * @param request - working directory, command string, and optional timeout.
+   * @returns structured execution result with sandbox facts.
+   */
+  async executeLocalShellCommand(request: {
+    readonly workdir: string
+    readonly command: string
+    readonly timeoutMs?: number
+  }): Promise<Omit<EdgeVfsExecResult, 'vpath'>> {
+    const local = this.getLocalNode()
+    if (local === undefined) {
+      throw new Error('Local node unavailable')
+    }
+    const shell = this.ctx.get('shell')
+    if (shell === undefined) {
+      throw new Error(`Node "${local.name}" has no ctx.shell sandboxed executor mounted`)
+    }
+    const resolvedWorkdir = await resolveAllowedPath(request.workdir, local.allowedRoots ?? [])
+    const spec = shell.resolve({
+      command: request.command,
+      workdir: resolvedWorkdir,
+      ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    })
+    const execution = await shell.execute(spec)
+    const res = await execution.result()
+    return {
+      nodeName: local.name,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      stdout: res.stdout.text,
+      stderr: res.stderr.text,
+      ...(res.sandbox?.mode === undefined ? {} : { sandboxMode: res.sandbox.mode }),
+      ...(res.sandbox?.denied === undefined ? {} : { sandboxDenied: res.sandbox.denied }),
+    }
+  }
+
+  /**
+   * Execute a sandboxed shell command on whichever local or remote machine owns `request.cwd`.
+   * Reuses the target machine's native `ctx.shell` + `ctx.sandboxPolicy` confinement.
+   * @param request - virtual working directory, command string, and optional timeout.
+   * @returns structured execution result including sandbox enforcement facts.
+   */
+  async vfsExec(request: EdgeVfsExecRequest): Promise<EdgeVfsExecResult> {
+    const parsed = parseVfsPath(request.cwd)
+    if (parsed.kind !== 'machine') {
+      throw new Error(`Command working directory "${request.cwd}" must point to a mounted directory on a machine (e.g. /win/Desktop)`)
+    }
+    const target = this.resolveTargetNode(parsed.nodeSelector)
+    if (target === undefined) {
+      throw new Error(`No online node matching virtual path segment "/${parsed.nodeSelector}"`)
+    }
+    const resolved = resolveMountTarget(target.allowedRoots, parsed.segments)
+    if (resolved === undefined) {
+      throw new Error(`Working directory "${request.cwd}" must resolve inside a mounted allowedRoot on "${target.name}"`)
+    }
+    const remoteWorkdir = joinRemoteMountPath(resolved.mount.path, resolved.relativePath)
+    const canonicalVpath = resolved.relativePath === '.'
+      ? `/${target.name}/${resolved.mount.alias}`
+      : `/${target.name}/${resolved.mount.alias}/${resolved.relativePath}`
+
+    if (target.isLocal) {
+      const outcome = await this.executeLocalShellCommand({
+        workdir: remoteWorkdir,
+        command: request.command,
+        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      })
+      return { vpath: canonicalVpath, ...outcome }
+    }
+
+    const raw = await this.network.callPeer(
+      target.id,
+      'shell.exec',
+      {
+        workdir: remoteWorkdir,
+        command: request.command,
+        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      },
+      {
+        taskProfile: 'rpc',
+        ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs + 5_000 }),
+      },
+    )
+    const outcome = raw as Omit<EdgeVfsExecResult, 'vpath'>
+    return { vpath: canonicalVpath, ...outcome }
   }
 
   /**
@@ -998,6 +1234,63 @@ export class EdgeHubService extends Service {
     const online = node.isLocal || (this.now() - node.lastHeartbeatAt) <= this.options.heartbeatTimeoutMs
     return { ...node, online }
   }
+
+  private reconcileVfsTree(): void {
+    const patches = this.vfs.syncNodes(this.listNodes())
+    if (patches.length > 0) {
+      this.ctx.emit('edge-hub/vfs-changed', patches)
+    }
+  }
+
+  private renderSysVirtualFile(name: 'nodes' | 'links' | 'brains'): string {
+    if (name === 'nodes') {
+      return JSON.stringify(
+        this.listNodes().map(n => ({
+          id: n.id,
+          name: n.name,
+          platform: n.platform,
+          online: n.online,
+          isLocal: n.isLocal,
+          mounts: deriveMountRoots(n.allowedRoots).map(m => m.alias),
+          capabilities: n.capabilities,
+          rttMs: n.metrics.rttMs,
+        })),
+        null,
+        2,
+      )
+    }
+    if (name === 'links') {
+      return JSON.stringify(this.listLinks(), null, 2)
+    }
+    return JSON.stringify(
+      this.listNodes()
+        .filter(n => n.brain?.enabled)
+        .map(n => ({
+          id: n.id,
+          name: n.name,
+          platform: n.platform,
+          online: n.online,
+          priority: n.brain?.priority ?? 0,
+          models: n.brain?.models ?? [],
+          rttMs: n.metrics.rttMs,
+        })),
+      null,
+      2,
+    )
+  }
+}
+
+function joinRemoteMountPath(rootPath: string, relativePath: string): string {
+  if (relativePath === '' || relativePath === '.') return rootPath
+  const isWindowsPath = /^[a-zA-Z]:[\\/]/.test(rootPath) || rootPath.includes('\\')
+  if (isWindowsPath) {
+    const base = rootPath.replace(/[\\/]+$/, '')
+    const rel = relativePath.replaceAll('/', '\\').replace(/^\\+/, '')
+    return `${base}\\${rel}`
+  }
+  const base = rootPath.replace(/\/+$/, '')
+  const rel = relativePath.replace(/^\/+/, '')
+  return `${base}/${rel}`
 }
 
 function computeUrgencyBonus(kind: EdgeChannelKind, urgency: MessageRouteRequest['urgency']): number {

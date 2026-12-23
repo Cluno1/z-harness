@@ -202,7 +202,10 @@ export function parsePeerFrame(raw: string): PeerFrame | undefined {
     case 'rpc/request':
       if (
         typeof rec.requestId !== 'string'
-        || (rec.method !== 'fs.listDir' && rec.method !== 'fs.readFile' && rec.method !== 'brain.runTurn')
+        || (rec.method !== 'fs.listDir'
+          && rec.method !== 'fs.readFile'
+          && rec.method !== 'brain.runTurn'
+          && rec.method !== 'shell.exec')
         || typeof rec.params !== 'object'
         || rec.params === null
       ) {

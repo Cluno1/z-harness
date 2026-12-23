@@ -1031,6 +1031,15 @@ export class EdgePeerMesh {
           allowedRoots: local.allowedRoots ?? [],
           ...(maxBytes === undefined ? {} : { maxBytes }),
         })
+      } else if (req.method === 'shell.exec') {
+        const workdir = typeof req.params.workdir === 'string' ? req.params.workdir : '.'
+        const command = typeof req.params.command === 'string' ? req.params.command : ''
+        const timeoutMs = typeof req.params.timeoutMs === 'number' ? req.params.timeoutMs : undefined
+        result = await this.hub.executeLocalShellCommand({
+          workdir,
+          command,
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        })
       } else {
         const prompt = typeof req.params.prompt === 'string' ? req.params.prompt : ''
         const model = typeof req.params.model === 'string' ? req.params.model : undefined

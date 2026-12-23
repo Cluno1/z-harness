@@ -634,3 +634,206 @@ export function createReadFileTool(hub: EdgeHubService): ToolDefinition {
     },
   })
 }
+
+/**
+ * Create the unified `edge_vfs_list` tool presenting all online machines and `/sys/*`
+ * as a single POSIX virtual directory tree (`/` -> `/<node>/<alias>/...`).
+ * @param hub - target {@link EdgeHubService}.
+ * @returns model-facing tool definition.
+ */
+export function createVfsListTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_vfs_list',
+    description:
+      'List entries in the unified Single-System-Image virtual filesystem (`/` lists online machines and `/sys`, `/<node>` lists mounted roots, `/<node>/<alias>/...` lazily lists files over the network substrate).',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      path: {
+        type: 'string',
+        description: 'Unified virtual path (e.g. `/`, `/sys`, `/win`, `/win/Desktop`, `/mac/code`). Defaults to `/`.',
+      },
+      maxEntries: {
+        type: 'number',
+        description: 'Optional maximum entries to return (default 200).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          vpath: { type: 'string', required: true },
+          nodeName: { type: 'string' },
+          truncated: { type: 'boolean', required: true },
+          entries: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                name: { type: 'string', required: true },
+                vpath: { type: 'string', required: true },
+                kind: { type: 'string', required: true },
+                sizeBytes: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, out) => {
+        const lines = out.entries.length === 0
+          ? [`${out.vpath} (empty)`]
+          : [
+            `${out.vpath} (${out.entries.length} entries${out.truncated ? ', truncated' : ''}):`,
+            ...out.entries.map(e => `  [${e.kind}] ${e.vpath}${e.sizeBytes === undefined ? '' : ` (${e.sizeBytes} B)`}`),
+          ]
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    execute: async (args) => {
+      const res = await hub.vfsList(args.path ?? '/', {
+        ...(args.maxEntries === undefined ? {} : { maxEntries: args.maxEntries }),
+      })
+      return {
+        vpath: res.vpath,
+        ...(res.nodeName === undefined ? {} : { nodeName: res.nodeName }),
+        truncated: res.truncated,
+        entries: res.entries.map(e => ({
+          name: e.name,
+          vpath: e.vpath,
+          kind: e.kind,
+          ...(e.sizeBytes === undefined ? {} : { sizeBytes: e.sizeBytes }),
+        })),
+      }
+    },
+  })
+}
+
+/**
+ * Create the unified `edge_vfs_read` tool for reading files across any online machine
+ * or virtual status files (`/sys/nodes`, `/sys/links`, `/sys/brains`).
+ * @param hub - target {@link EdgeHubService}.
+ * @returns model-facing tool definition.
+ */
+export function createVfsReadTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_vfs_read',
+    description:
+      'Read a UTF-8 text file from any online machine via its unified virtual path (e.g. `/win/Desktop/plan.txt`) or read live cluster state from `/sys/nodes`, `/sys/links`, `/sys/brains`.',
+    host: 'independent',
+    isConcurrencySafe: () => true,
+    parameters: {
+      path: {
+        type: 'string',
+        required: true,
+        description: 'Unified virtual file path (e.g. `/win/Desktop/note.md` or `/sys/brains`).',
+      },
+      maxBytes: {
+        type: 'number',
+        description: 'Optional maximum bytes to read (default 65536).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          vpath: { type: 'string', required: true },
+          nodeName: { type: 'string' },
+          content: { type: 'string', required: true },
+          totalBytes: { type: 'number', required: true },
+          truncated: { type: 'boolean', required: true },
+        },
+      },
+      render: (_args, out) => [{
+        type: 'text',
+        text: `${out.vpath} (${out.totalBytes} B${out.truncated ? ', truncated' : ''}):\n${out.content}`,
+      }],
+    },
+    execute: async (args) => {
+      const res = await hub.vfsRead(args.path, {
+        ...(args.maxBytes === undefined ? {} : { maxBytes: args.maxBytes }),
+      })
+      return {
+        vpath: res.vpath,
+        ...(res.nodeName === undefined ? {} : { nodeName: res.nodeName }),
+        content: res.content,
+        totalBytes: res.totalBytes,
+        truncated: res.truncated,
+      }
+    },
+  })
+}
+
+/**
+ * Create the unified `edge_vfs_exec` tool that executes a command inside a whitelisted virtual
+ * working directory on the owning machine, reusing that machine's native `ctx.shell` OS sandbox.
+ * @param hub - target {@link EdgeHubService}.
+ * @returns model-facing tool definition.
+ */
+export function createVfsExecTool(hub: EdgeHubService): ToolDefinition {
+  return defineTool({
+    name: 'edge_vfs_exec',
+    description:
+      'Execute a shell command inside a mounted virtual working directory (e.g. `/win/Desktop` or `/mac/code`) on the owning machine, confined by that machine\'s native OS sandbox (`ctx.shell`).',
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    parameters: {
+      cwd: {
+        type: 'string',
+        required: true,
+        description: 'Unified virtual working directory inside a mounted root (e.g. `/win/Desktop`).',
+      },
+      command: {
+        type: 'string',
+        required: true,
+        description: 'Shell command to execute under the target machine\'s sandboxed shell.',
+      },
+      timeoutMs: {
+        type: 'number',
+        description: 'Optional command timeout in milliseconds.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          vpath: { type: 'string', required: true },
+          nodeName: { type: 'string', required: true },
+          exitCode: { type: 'number' },
+          timedOut: { type: 'boolean', required: true },
+          stdout: { type: 'string', required: true },
+          stderr: { type: 'string', required: true },
+          sandboxMode: { type: 'string' },
+          sandboxDenied: { type: 'boolean' },
+        },
+      },
+      render: (_args, out) => {
+        const sandboxTag = out.sandboxMode ? ` sandbox=${out.sandboxMode}${out.sandboxDenied ? ' DENIED' : ''}` : ''
+        const header = `[${out.nodeName}] ${out.vpath} exit=${out.exitCode ?? 'null'}${out.timedOut ? ' timedOut' : ''}${sandboxTag}`
+        const body = [out.stdout, out.stderr ? `stderr:\n${out.stderr}` : ''].filter(Boolean).join('\n')
+        return [{ type: 'text', text: body ? `${header}\n${body}` : header }]
+      },
+    },
+    execute: async (args) => {
+      const res = await hub.vfsExec({
+        cwd: args.cwd,
+        command: args.command,
+        ...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs }),
+      })
+      return {
+        vpath: res.vpath,
+        nodeName: res.nodeName,
+        ...(res.exitCode === null ? {} : { exitCode: res.exitCode }),
+        timedOut: res.timedOut,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        ...(res.sandboxMode === undefined ? {} : { sandboxMode: res.sandboxMode }),
+        ...(res.sandboxDenied === undefined ? {} : { sandboxDenied: res.sandboxDenied }),
+      }
+    },
+  })
+}

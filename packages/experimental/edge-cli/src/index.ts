@@ -107,6 +107,16 @@ export class EdgeCliController {
       return 'continue'
     }
 
+    if (line === '/ls' || line.startsWith('/ls ')) {
+      await this.handleLsCommand(line.slice(3).trim())
+      return 'continue'
+    }
+
+    if (line === '/cat' || line.startsWith('/cat ')) {
+      await this.handleCatCommand(line.slice(4).trim())
+      return 'continue'
+    }
+
     await this.runAgentTurn(line)
     return 'continue'
   }
@@ -390,6 +400,38 @@ export class EdgeCliController {
     this.writeLine('Usage: /mock [contacts | inbound <email|qq|lark|webhook> <from> <subject>]')
   }
 
+  private async handleLsCommand(argText: string): Promise<void> {
+    const targetPath = argText.trim() || '/'
+    try {
+      const res = await this.hub.vfsList(targetPath)
+      if (res.entries.length === 0) {
+        this.writeLine(`${res.vpath} (empty)`)
+        return
+      }
+      this.writeLine(`${res.vpath}:`)
+      for (const e of res.entries) {
+        const size = e.sizeBytes === undefined ? '' : ` (${e.sizeBytes} B)`
+        this.writeLine(`  [${e.kind}] ${e.vpath}${size}`)
+      }
+    } catch (err: unknown) {
+      this.writeLine(`Error: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  private async handleCatCommand(argText: string): Promise<void> {
+    const targetPath = argText.trim()
+    if (targetPath === '') {
+      this.writeLine('Usage: /cat <vpath>  (e.g. /sys/brains or /win/Desktop/plan.txt)')
+      return
+    }
+    try {
+      const res = await this.hub.vfsRead(targetPath)
+      this.writeLine(res.content)
+    } catch (err: unknown) {
+      this.writeLine(`Error: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   private async runAgentTurn(promptText: string): Promise<void> {
     let streamed = false
     const result = await this.hub.runBrainTurn({
@@ -445,6 +487,8 @@ const HELP_TEXT = [
   '  /edge events                       List recent aggregated inbound events',
   '  /mock contacts                     List mock contacts',
   '  /mock inbound <kind> <from> <subject>  Simulate a cross-node inbound event',
+  '  /ls [vpath]                        List unified virtual filesystem (/, /sys, /win/Desktop, ...)',
+  '  /cat <vpath>                       Read a file or virtual state node (/sys/brains, /win/Desktop/...)',
   '  /quit                              Exit the CLI session',
 ].join('\n')
 

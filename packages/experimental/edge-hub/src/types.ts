@@ -585,7 +585,7 @@ export type EdgeBrainExecutor = (request: {
 }) => Promise<{ readonly text: string; readonly model?: string }>
 
 /** Supported symmetric peer RPC methods executed between equal z-harness nodes. */
-export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'brain.runTurn'
+export type EdgeRpcMethod = 'fs.listDir' | 'fs.readFile' | 'brain.runTurn' | 'shell.exec'
 
 /** Options for invoking a remote peer RPC over the network substrate. */
 export interface EdgePeerRpcCallOptions {
@@ -680,4 +680,114 @@ export interface NetworkLinkDecision {
   readonly keptByHysteresis: boolean
   /** Diagnostic reason when `selected` is undefined. */
   readonly reason?: string
+}
+
+/** Named or raw whitelisted root directory mounted into the unified virtual filesystem tree. */
+export interface EdgeMountRoot {
+  /** Short POSIX-safe mount alias (e.g. `Desktop`, `code`). */
+  readonly alias: string
+  /** Concrete local absolute path on the owning machine. */
+  readonly path: string
+}
+
+/** Node kind inside the reactive VFS skeleton tree. */
+export type VfsNodeKind = 'root' | 'sys' | 'sys-file' | 'machine' | 'mount' | 'directory' | 'file'
+
+/** Lightweight VNode representing one entry in the top-level reactive virtual mount tree. */
+export interface VfsTreeNode {
+  /** Canonical POSIX virtual path (e.g. `/`, `/sys/brains`, `/zld-win`, `/zld-win/Desktop`). */
+  readonly vpath: string
+  /** Entry display name. */
+  readonly name: string
+  /** Semantic kind of this virtual node. */
+  readonly kind: VfsNodeKind
+  /** Owning node id for machine and mount nodes. */
+  readonly nodeId?: EdgeNodeId
+  /** Platform for machine nodes. */
+  readonly platform?: EdgePlatform
+  /** Whether the backing node is online. */
+  readonly online?: boolean
+  /** Child VNodes when this node is a skeleton container. */
+  readonly children?: readonly VfsTreeNode[]
+}
+
+/** Minimal incremental diff patch emitted when the reactive VFS mount tree changes. */
+export interface VfsPatchOp {
+  /** Diff operation kind. */
+  readonly type: 'add' | 'remove' | 'update'
+  /** Affected canonical virtual path. */
+  readonly vpath: string
+  /** Updated VNode payload (present for `add` and `update`). */
+  readonly node?: VfsTreeNode
+}
+
+/** Reactive watcher callback invoked when VFS nodes matching a watched prefix change. */
+export type VfsWatchListener = (patches: readonly VfsPatchOp[]) => void
+
+/** One entry returned by unified `vfsList`. */
+export interface EdgeVfsEntry {
+  /** Entry name. */
+  readonly name: string
+  /** Canonical virtual path of this entry. */
+  readonly vpath: string
+  /** Entry kind. */
+  readonly kind: VfsNodeKind | 'other'
+  /** File size in bytes when `kind === 'file'`. */
+  readonly sizeBytes?: number
+}
+
+/** Structured result of listing a unified virtual path (`/` | `/sys` | `/<node>/<alias>/...`). */
+export interface EdgeVfsListResult {
+  /** Canonical virtual path listed. */
+  readonly vpath: string
+  /** Target node name when resolved to a physical machine. */
+  readonly nodeName?: string
+  /** Listed entries. */
+  readonly entries: readonly EdgeVfsEntry[]
+  /** True when physical directory entries were truncated at `maxEntries`. */
+  readonly truncated: boolean
+}
+
+/** Structured result of reading a file or virtual `/sys/*` state node via unified VFS path. */
+export interface EdgeVfsReadResult {
+  /** Canonical virtual path read. */
+  readonly vpath: string
+  /** Target node name when resolved to a physical machine. */
+  readonly nodeName?: string
+  /** UTF-8 text content. */
+  readonly content: string
+  /** Total byte size. */
+  readonly totalBytes: number
+  /** True when truncated to `maxBytes`. */
+  readonly truncated: boolean
+}
+
+/** Request to execute a sandboxed shell command at a unified virtual working directory. */
+export interface EdgeVfsExecRequest {
+  /** Virtual working directory (must resolve inside a whitelisted mount on a local or remote node). */
+  readonly cwd: string
+  /** Shell command to run through the target machine's `ctx.shell` sandboxed executor. */
+  readonly command: string
+  /** Optional timeout in milliseconds. */
+  readonly timeoutMs?: number
+}
+
+/** Result of executing a sandboxed shell command over the unified execution layer. */
+export interface EdgeVfsExecResult {
+  /** Canonical virtual working directory used. */
+  readonly vpath: string
+  /** Node name that executed the command. */
+  readonly nodeName: string
+  /** Process exit code, or null when terminated by signal/timeout. */
+  readonly exitCode: number | null
+  /** True when the command hit its deadline. */
+  readonly timedOut: boolean
+  /** Captured standard output text. */
+  readonly stdout: string
+  /** Captured standard error text. */
+  readonly stderr: string
+  /** Sandbox mode enforced by the target machine's `ctx.shell`, when sandboxed. */
+  readonly sandboxMode?: string
+  /** True when the target machine's OS sandbox denied a file effect. */
+  readonly sandboxDenied?: boolean
 }
