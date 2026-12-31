@@ -38,7 +38,7 @@ The bundle switches off DSH's own desktop control, so the hub never starts a nat
 
 `bash` with `tty: true` returns the first screen and a job id for `machine_input`. When the reply to an input is lost, the hub sends the same input again under the same id, and the machine types it once.
 
-A password can reach a program in three ways: the user types it on that machine, the user tells the model and the model types it, or the model uses another way that needs none. **A password told to the model stays in the conversation and is sent to the model provider.** Neither the hub's work records nor the machine store what is typed.
+When a program asks for a password, the model asks the user and types the answer. The user cannot type it on the machine, because the program runs in a background terminal without a window. **A password told to the model stays in the conversation and is sent to the model provider.** Neither the hub's work records nor the machine store what is typed.
 
 ### Checks
 

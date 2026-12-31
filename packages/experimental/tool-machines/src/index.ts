@@ -159,7 +159,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       'A command for an offline machine is registered and starts once, by itself, when the machine is back. Never start it a second time.',
       'Prefer one script that does several steps over many small commands.',
       'For a program that asks questions or shows a menu, call bash with tty: true and answer with machine_input. Use plain bash for everything else.',
-      'When such a program asks for a password, tell the user which program on which machine is waiting. They may give it to you to type, type it on that machine themselves, or prefer another way; you can go on with other work meanwhile. Type a password only into the prompt that asks for it. Never repeat it and never put it in a command or a file.',
+      'When such a program asks for a password, ask the user for it at once, naming the program and the machine; the program waits until you type it. Type what they give you with machine_input, only into the prompt that asks for it. Never repeat it and never put it in a command or a file.',
     ].join('\n'),
     retirement: 'The machine tools are no longer available. Their guidance no longer applies.',
   })
