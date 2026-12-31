@@ -84,7 +84,9 @@ $item.SetAccessControl($acl)`
 export async function restrict(path: string): Promise<void> {
   // PowerShell 7 lacks these methods, so this names the version that is part of Windows.
   await run(systemProgram(join('WindowsPowerShell', 'v1.0', 'powershell.exe')), ['-NoProfile', '-NonInteractive', '-Command', RESTRICT], {
-    windowsHide: true, env: { ...process.env, DSH_RESTRICT_PATH: path },
+    windowsHide: true,
+    // A module path left by PowerShell 7 would keep this version from loading its own modules.
+    env: { ...process.env, PSModulePath: undefined, DSH_RESTRICT_PATH: path },
   })
 }
 

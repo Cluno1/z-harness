@@ -17,7 +17,7 @@ import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import type { JobId } from '@deepseek-ai/dsh-jobs'
 import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, ModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
@@ -41,7 +41,7 @@ class QuietModel extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   seesImages = true
 
-  override async resolveModel(provider: string, model: string): Promise<ModelInfo> {
+  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
     return { ...await super.resolveModel(provider, model), inputModalities: this.seesImages ? ['text', 'image'] : ['text'] }
   }
 

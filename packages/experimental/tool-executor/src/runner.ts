@@ -163,6 +163,8 @@ const main = async () => {
   } else {
     const request = JSON.parse(fs.readFileSync(path.join(dir, 'request.json'), 'utf8'))
     const output = fs.openSync(path.join(dir, 'output.log'), 'a', 0o600)
+    // PowerShell 7 leaves its module path to what it starts, and version 5.1 cannot load its own modules from there. Without it, 5.1 uses its default.
+    if (/\\powershell\.exe$/i.test(SHELL.file)) delete process.env.PSModulePath
     const identity = await identify()
     if (request.tty === true) {
       runTerminal(request, output, identity)

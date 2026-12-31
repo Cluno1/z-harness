@@ -279,7 +279,7 @@ describe('tool executor', { timeout: 30_000 }, () => {
       const part = (await call('job_output', { id: 'step-1', offset, limit: 4 })).body
       collected += part.text
       offset = part.nextOffset
-      complete = part.complete
+      complete = part.complete === true
     }
     expect(collected).toBe(first.text)
     expect((await call('job_output', { id: 'step-1', offset: 999 })).status).toBe(400)
@@ -508,7 +508,8 @@ describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
     await boot()
     for (const path of [join(home, 'token'), join(home, 'state'), join(home, 'state', 'jobs')]) {
       const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command',
-        `(Get-Acl -LiteralPath '${path}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`])
+        `(Get-Acl -LiteralPath '${path}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`],
+      { env: { ...process.env, PSModulePath: undefined } })
       // Administrators, S-1-5-32-544, can take any file anyway; Windows may list them on a directory that was just created.
       const ids = new Set(stdout.trim().split(/\s+/).filter(id => id !== 'S-1-5-32-544'))
       expect(ids.size, `${path}: ${[...ids].join(' ')}`).toBe(2)
@@ -525,6 +526,21 @@ describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
     expect(first.text.replaceAll('\r', '')).toBe('bad\n\u4F60\u597D "q"\n')
     expect((await pwsh(command, input)).body).toMatchObject({ started: false, text: first.text })
     expect((await readFile(join(work, 'count'), 'utf8')).trim()).toBe('ran')
+  })
+
+  it('finds PowerShell modules although the executor was started from another PowerShell version', async () => {
+    vi.stubEnv('PSModulePath', String.raw`C:\Program Files\PowerShell\7\Modules`)
+    try {
+      await boot()
+      for (const tty of [false, true]) {
+        const { body } = await pwsh('(Get-Acl .).Owner; "ended $?"', { tty, id: `acl-${tty}` })
+        expect(body.started).toBe(true)
+        const done = (await call('job_output', { id: `acl-${tty}`, wait_ms: 20_000 })).body
+        expect(done.text).toContain('ended True')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it('keeps commands and terminals running across an executor restart', async () => {
