@@ -68,6 +68,14 @@ export function fullPath(value: unknown, field: string): string {
 /** A full path, because PATH may offer a different program of the same name. */
 const systemProgram = (name: string): string => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name)
 
+/**
+ * Copy the environment for Windows PowerShell 5.1. A module path left by PowerShell 7 would keep it from
+ * loading its own modules; without one it uses its default.
+ * @returns the environment without that path, however its name is written.
+ */
+export const environmentFor51 = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'))
+
 // Replaces the whole list: removing only inherited entries would keep one that was added to the file itself.
 const RESTRICT = `$ErrorActionPreference = 'Stop'
 $item = Get-Item -Force -LiteralPath $env:DSH_RESTRICT_PATH
@@ -84,9 +92,7 @@ $item.SetAccessControl($acl)`
 export async function restrict(path: string): Promise<void> {
   // PowerShell 7 lacks these methods, so this names the version that is part of Windows.
   await run(systemProgram(join('WindowsPowerShell', 'v1.0', 'powershell.exe')), ['-NoProfile', '-NonInteractive', '-Command', RESTRICT], {
-    windowsHide: true,
-    // A module path left by PowerShell 7 would keep this version from loading its own modules.
-    env: { ...process.env, PSModulePath: undefined, DSH_RESTRICT_PATH: path },
+    windowsHide: true, env: { ...environmentFor51(), DSH_RESTRICT_PATH: path },
   })
 }
 

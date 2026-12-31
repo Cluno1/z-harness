@@ -22,7 +22,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import type { ReplyImage } from '../src/images.ts'
 import * as Executor from '../src/index.ts'
-import { SHELL } from '../src/platform.ts'
+import { environmentFor51, SHELL } from '../src/platform.ts'
 import type { TerminalScreen } from '../src/terminal.ts'
 
 interface Body {
@@ -509,7 +509,7 @@ describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
     for (const path of [join(home, 'token'), join(home, 'state'), join(home, 'state', 'jobs')]) {
       const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command',
         `(Get-Acl -LiteralPath '${path}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`],
-      { env: { ...process.env, PSModulePath: undefined } })
+      { env: environmentFor51() })
       // Administrators, S-1-5-32-544, can take any file anyway; Windows may list them on a directory that was just created.
       const ids = new Set(stdout.trim().split(/\s+/).filter(id => id !== 'S-1-5-32-544'))
       expect(ids.size, `${path}: ${[...ids].join(' ')}`).toBe(2)
@@ -533,10 +533,8 @@ describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
     try {
       await boot()
       for (const tty of [false, true]) {
-        const { body } = await pwsh('(Get-Acl .).Owner; "ended $?"', { tty, id: `acl-${tty}` })
-        expect(body.started).toBe(true)
-        const done = (await call('job_output', { id: `acl-${tty}`, wait_ms: 20_000 })).body
-        expect(done.text).toContain('ended True')
+        await pwsh('$owner = (Get-Acl .).Owner; "found $($owner.Length -gt 0)"', { tty, id: `acl-${tty}` })
+        expect((await finished(`acl-${tty}`)).text).toContain('found True')
       }
     } finally {
       vi.unstubAllEnvs()
