@@ -4,13 +4,14 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { ToolRegistryUnavailableError } from '@deepseek-ai/dsh-tools'
 import { REQUIRED_TOOLS, ToolExecutor } from './executor.ts'
+import { restrict, WINDOWS } from './platform.ts'
 import { listen } from './server.ts'
 
 export { ExecutorError } from './errors.ts'
@@ -61,13 +62,15 @@ const invalidConfig = (message: string): HarnessError => new HarnessError(`tool-
 
 async function loadToken(path: string): Promise<string> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  try {
-    await writeFile(path, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  await (await open(path, 'a', 0o600)).close()
+  // Windows has no mode to refuse, so the file is always closed to other users, and before the token is in it.
+  if (WINDOWS) await restrict(path)
+  else if (((await stat(path)).mode & 0o077) !== 0) throw invalidConfig(`${path} must not be accessible to other users (chmod 600)`)
+  let token = (await readFile(path, 'utf8')).trim()
+  if (token === '') {
+    token = randomBytes(32).toString('hex')
+    await writeFile(path, `${token}\n`)
   }
-  if (((await stat(path)).mode & 0o077) !== 0) throw invalidConfig(`${path} must not be accessible to other users (chmod 600)`)
-  const token = (await readFile(path, 'utf8')).trim()
   if (token.length < 32) throw invalidConfig(`the token in ${path} must have at least 32 characters`)
   return token
 }
@@ -106,7 +109,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 }
 
 async function start(ctx: Context, config: Config): Promise<void> {
-  if (process.platform === 'win32') throw invalidConfig('Windows is not supported yet')
   for (const key of ['stateDir', 'tokenFile'] as const) {
     if (!isAbsolute(config[key])) throw invalidConfig(`${key} must be an absolute path`)
   }

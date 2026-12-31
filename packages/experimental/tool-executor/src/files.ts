@@ -3,8 +3,9 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { ExecutorError } from './errors.ts'
+import { fullPath, WINDOWS } from './platform.ts'
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT'
@@ -57,10 +58,7 @@ export class VersionedFiles {
    * @returns the normalized absolute path.
    */
   static path(value: unknown): string {
-    if (typeof value !== 'string' || !isAbsolute(value)) {
-      throw new ExecutorError('INVALID_INPUT', 'file_path must be an absolute path')
-    }
-    return resolve(value)
+    return resolve(fullPath(value, 'file_path'))
   }
 
   /**
@@ -87,7 +85,8 @@ export class VersionedFiles {
    * @returns the write's result and the file version after it.
    */
   async write<T>(path: string, version: string | undefined, write: () => Promise<T>): Promise<{ result: T; version: string | undefined }> {
-    return this.exclusive(await canonicalPath(path), async () => {
+    const canonical = await canonicalPath(path)
+    return this.exclusive(WINDOWS ? canonical.toLowerCase() : canonical, async () => {
       const exists = await entryExists(path)
       if (exists && version === undefined) {
         throw new ExecutorError('VERSION_REQUIRED', `${path} already exists; read it and pass its version`)

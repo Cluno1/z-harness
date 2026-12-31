@@ -17,8 +17,8 @@ export const KEYS: Readonly<Record<string, string>> = {
 export interface TerminalAddress {
   readonly port: number
   readonly token: string
-  /** Terminal device, such as `/dev/ttys003`. */
-  readonly device: string
+  /** Terminal device, such as `/dev/ttys003`; absent on Windows. */
+  readonly device?: string
 }
 
 /** The visible screen as plain text; the cursor counts from 0. */

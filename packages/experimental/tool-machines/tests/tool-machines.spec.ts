@@ -176,6 +176,15 @@ describe.skipIf(process.platform === 'win32')('tool machines', { timeout: 40_000
     expect((await call('read', { machine: 'other', file_path })).isError).toBe(true)
   })
 
+  it('runs nothing when the command is written for another shell', async () => {
+    await online()
+    await openHub()
+    const refused = await call('pwsh', { command: 'echo hi > made', workdir: work, description: 'wrong shell' })
+    expect(refused).toMatchObject({ isError: true, text: expect.stringContaining('this machine has no pwsh; nothing ran') as string })
+    expect(await readdir(work)).toEqual([])
+    expect(await readdir(join(home, 'hub')).then(files => files.filter(file => file.endsWith('.json')))).toEqual([])
+  })
+
   it('shows an image to a model that can see, and transfers nothing for one that cannot', async () => {
     await online()
     await openHub()

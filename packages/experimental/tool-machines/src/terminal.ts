@@ -102,7 +102,7 @@ export function registerTerminalInput(ctx: Context, work: RemoteWork, waitMs: nu
   ctx.tools.register(defineTool({
     name: 'machine_input',
     host: 'independent',
-    description: 'Type into a program started by bash with tty: true, then return its screen once it stops changing. Give neither text nor keys to only look at the screen.',
+    description: 'Type into a program started by bash or pwsh with tty: true, then return its screen once it stops changing. Give neither text nor keys to only look at the screen.',
     parameters: {
       job_id: { type: 'string', required: true, description: 'Background job id of the program.' },
       text: { type: 'string', description: 'Text to type exactly as given. It does not press Enter.' },

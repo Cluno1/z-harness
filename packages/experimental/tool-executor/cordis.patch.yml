@@ -19,10 +19,13 @@
       name: '@deepseek-ai/dsh-subprocess-local'
     - id: shell-env
       name: '@deepseek-ai/dsh-shell-env'
+    # On Windows the executor starts commands itself.
     - id: bash-local
       name: '@deepseek-ai/dsh-bash-local'
+      disabled: !!js process.platform === 'win32'
     - id: tool-bash
       name: '@deepseek-ai/dsh-tool-bash'
+      disabled: !!js process.platform === 'win32'
     # Overwrite protection is the executor's version check. apply_patch changes
     # several files in one call, which that check does not cover yet.
     - id: tool-fs

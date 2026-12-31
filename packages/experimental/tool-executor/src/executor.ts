@@ -1,6 +1,5 @@
 /** The table of tools callers can use, and the one way to call them. */
 
-import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ExecutorError } from './errors.ts'
@@ -8,12 +7,13 @@ import { VersionedFiles } from './files.ts'
 import { readImage } from './images.ts'
 import type { ImageRequest } from './images.ts'
 import { JobStore } from './jobs.ts'
+import { fullPath, launchDetached, SHELL, shellDescription, WINDOWS } from './platform.ts'
 import { KEYS } from './terminal.ts'
 import { callNative, custom, native, resultText, withReadVersion, withVersion } from './tools.ts'
 import type { CallResult, ExecutorTool, Field, Input, ToolDescription } from './tools.ts'
 
 /** DSH tools every executor needs; startup fails while one is missing. */
-export const REQUIRED_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'bash'] as const
+export const REQUIRED_TOOLS: readonly string[] = ['read', 'write', 'edit', 'glob', 'grep', ...WINDOWS ? [] : ['bash']]
 
 /** Limits the deployment chooses. */
 export interface ExecutorLimits {
@@ -56,8 +56,10 @@ function checkWait(waitMs: number): void {
   if (waitMs > MAX_WAIT_MS) throw new ExecutorError('INVALID_INPUT', `wait_ms must be at most ${MAX_WAIT_MS}`)
 }
 
-/** `bash`: DSH starts the command, the job store keeps it across lost connections and restarts. */
-const bash = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
+const quote = (value: string): string => `'${value.replaceAll("'", String.raw`'\''`)}'`
+
+/** `bash`, or `pwsh` on Windows: the job store keeps the command across lost connections and restarts. */
+const shell = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
   command: string
   workdir: string
   id?: string
@@ -65,9 +67,11 @@ const bash = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
   tty?: boolean
   wait_ms?: number
 }>({
-  description: 'Start a bash command in the background and return its job id at once. Repeating a call with the same id returns the same job without running it again.',
+  description: `Start a ${shellDescription()} command in the background and return its job id at once. Repeating a call with the same id returns the same job without running it again.`,
   fields: {
-    command: ['string', 'Command for `bash -c`.'],
+    command: ['string', WINDOWS
+      ? 'PowerShell command. A failed program makes the exit code 1; end with `exit $LASTEXITCODE` to get its own.'
+      : 'Command for `bash -c`.'],
     workdir: ['string', 'Absolute directory to run in.'],
     id: ['string', 'Caller-chosen job id; choose one to make a retry safe.'],
     description: ['string', 'What the command does.'],
@@ -77,7 +81,7 @@ const bash = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
   required: ['command', 'workdir'],
   async run({ id, command, workdir, description, tty, wait_ms: waitMs = 0 }) {
     checkWait(waitMs)
-    if (!isAbsolute(workdir)) throw new ExecutorError('INVALID_INPUT', 'workdir must be an absolute path')
+    fullPath(workdir, 'workdir')
     const started = await jobs.start(id, {
       command, workdir, description: description === undefined || description === '' ? 'Run a command' : description,
       ...tty === true ? { tty } : {},
@@ -167,7 +171,12 @@ export class ToolExecutor {
    * @returns the executor.
    */
   static async create(ctx: Context, limits: ExecutorLimits): Promise<ToolExecutor> {
-    const jobs = await JobStore.open(limits.stateDir, async (command, request) => {
+    const jobs = await JobStore.open(limits.stateDir, async (runner, dir, request) => {
+      if (WINDOWS) {
+        await launchDetached(runner, dir)
+        return
+      }
+      const command = [process.execPath, runner, dir].map(quote).join(' ')
       const result = await callNative(ctx, 'bash', { command, description: request.description, workdir: request.workdir })
       const exitCode = (result as { value?: { exitCode?: unknown } }).value?.exitCode
       if (result.isError || exitCode !== 0) throw new HarnessError(resultText(result), 'EXECUTOR_LAUNCH_FAILED')
@@ -181,7 +190,7 @@ export class ToolExecutor {
       grep: native(ctx, 'grep', { absolute: 'path' }),
       write: withVersion(files, native(ctx, 'write')),
       edit: withVersion(files, native(ctx, 'edit')),
-      bash: bash(jobs, limits.maxOutputBytes),
+      [SHELL]: shell(jobs, limits.maxOutputBytes),
       job_output: jobOutput(jobs, limits.maxOutputBytes),
       job_input: jobInput(jobs),
       job_list: jobList(jobs),
@@ -205,6 +214,9 @@ export class ToolExecutor {
    */
   async call(name: string, input: Input): Promise<CallResult> {
     const tool = Object.hasOwn(this.tools, name) ? this.tools[name] : undefined
+    if (tool === undefined && (name === 'bash' || name === 'pwsh')) {
+      throw new ExecutorError('UNKNOWN_TOOL', `this machine has no ${name}; nothing ran. Write the command for ${shellDescription()} and use the ${SHELL} tool`)
+    }
     if (tool === undefined) throw new ExecutorError('UNKNOWN_TOOL', `unknown tool: ${name}`)
     return tool.call(input)
   }

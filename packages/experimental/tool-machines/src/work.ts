@@ -140,7 +140,7 @@ export class RemoteWork {
    * @param work - what to do and where.
    * @returns the background job id.
    */
-  start(agent: Agent, work: Pick<WorkRecord, 'kind' | 'machine' | 'command' | 'workdir' | 'description' | 'tty'>): JobId {
+  start(agent: Agent, work: Pick<WorkRecord, 'kind' | 'machine' | 'command' | 'workdir' | 'description' | 'shell' | 'tty'>): JobId {
     return this.follow(agent, { ...work, id: randomUUID(), session: agent.id, jobId: '', sent: false, stopping: false })
   }
 
@@ -297,9 +297,9 @@ export class RemoteWork {
       return undefined
     }
     if (!record.sent) {
-      const { id, command, workdir, description, tty } = record
+      const { id, command, workdir, description, shell = 'bash', tty } = record
       // Not cancellable: a stop must know whether the machine has the command.
-      await machine.call('bash', { id, command, workdir, description, ...tty === true ? { tty } : {} }, checkTimeoutMs)
+      await machine.call(shell, { id, command, workdir, description, ...tty === true ? { tty } : {} }, checkTimeoutMs)
       record.sent = true
       this.records.save(record)
     }

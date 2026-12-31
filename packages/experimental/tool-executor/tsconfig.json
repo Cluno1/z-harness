@@ -28,6 +28,9 @@
     },
     {
       "path": "../../util/lazy-require"
+    },
+    {
+      "path": "../../shell/pwsh-local"
     }
   ]
 }

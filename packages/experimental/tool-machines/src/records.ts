@@ -13,6 +13,8 @@ export interface WorkRecord {
   readonly command: string
   readonly workdir: string
   readonly description: string
+  /** Tool that runs the command; absent for bash. */
+  readonly shell?: 'pwsh'
   /** The command runs in a terminal and takes input. */
   readonly tty?: true
   /** The id the model knows; replaced each time the hub attaches again. */

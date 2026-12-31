@@ -1,7 +1,6 @@
 /** Building blocks of the tool table: DSH tools, the executor's own tools, and the checks put around them. */
 
 import { randomUUID } from 'node:crypto'
-import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { HarnessError } from '@deepseek-ai/dsh-error'
@@ -9,6 +8,7 @@ import type { ContentBlock, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { ExecutorError } from './errors.ts'
 import { VersionedFiles } from './files.ts'
+import { fullPath } from './platform.ts'
 
 /** Tool input as received; each tool checks its own fields. */
 export type Input = Readonly<Record<string, unknown>>
@@ -71,10 +71,7 @@ export function native(ctx: Context, name: string, options: { readonly absolute?
     },
     async call(input) {
       const { absolute } = options
-      const path = absolute === undefined ? undefined : input[absolute]
-      if (absolute !== undefined && (typeof path !== 'string' || !isAbsolute(path))) {
-        throw new ExecutorError('INVALID_INPUT', `${absolute} must be an absolute path`)
-      }
+      if (absolute !== undefined) fullPath(input[absolute], absolute)
       const result = await callNative(ctx, name, input)
       return { isError: result.isError, text: resultText(result) }
     },

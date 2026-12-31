@@ -22,6 +22,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import type { ReplyImage } from '../src/images.ts'
 import * as Executor from '../src/index.ts'
+import { SHELL } from '../src/platform.ts'
 import type { TerminalScreen } from '../src/terminal.ts'
 
 interface Body {
@@ -62,9 +63,9 @@ async function boot(overrides: Partial<Executor.Config> = {}, tools = true, late
     await ctx.plugin(WorkingDirectory)
     await ctx.plugin(LocalSubprocessRuntime)
     await ctx.plugin(ShellEnv)
-    await ctx.plugin(LocalBashExecutor)
-    if (tools) await ctx.plugin(ToolBash)
-    await ctx.plugin(ToolFs, { readImage: false, applyPatch: false })
+    if (process.platform !== 'win32') await ctx.plugin(LocalBashExecutor)
+    if (tools && process.platform !== 'win32') await ctx.plugin(ToolBash)
+    if (tools || process.platform !== 'win32') await ctx.plugin(ToolFs, { readImage: false, applyPatch: false })
     await ctx.plugin(ToolFsSearch, { sampleOverCapGlobResults: false })
     const config = { port: 0, stateDir: join(home, 'state'), tokenFile: join(home, 'token'), ...overrides } as Executor.Config
     const started = ctx.plugin(Executor, config)
@@ -128,7 +129,11 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true })
 })
 
-describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000 }, () => {
+const windows = process.platform === 'win32'
+/** Tests whose commands are written for bash. */
+const posix = it.skipIf(windows)
+
+describe('tool executor', { timeout: 30_000 }, () => {
   it('gives every authenticated caller the same result and refuses the rest', async () => {
     await boot()
     expect(ctx!.get('agents')).toBeUndefined()
@@ -150,7 +155,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
 
     const listed = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
     expect(listed.tools.map(tool => tool.name)).toEqual(
-      ['read', 'read_image', 'glob', 'grep', 'write', 'edit', 'bash', 'job_output', 'job_input', 'job_list', 'job_kill'])
+      ['read', 'read_image', 'glob', 'grep', 'write', 'edit', SHELL, 'job_output', 'job_input', 'job_list', 'job_kill'])
     expect(Object.keys(listed.tools.find(tool => tool.name === 'write')!.parameters.properties)).toEqual(['file_path', 'content', 'version'])
 
     expect((await call('glob', { pattern: '*.txt', path: work })).body.text).toContain('a.txt')
@@ -162,10 +167,10 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect((await call('nope', {})).body.error.code).toBe('UNKNOWN_TOOL')
     expect((await call('read', { file_path: 'relative' })).body.error.code).toBe('INVALID_INPUT')
     expect((await call('glob', { pattern: '*' })).body.error.code).toBe('INVALID_INPUT')
-    expect((await call('bash', { command: 'id' })).body.error.code).toBe('INVALID_INPUT')
-    expect((await call('bash', { command: 'id', workdir: join(work, 'gone') })).body.error.code).toBe('INVALID_INPUT')
-    expect((await call('bash', { command: 'id', workdir: work, timeout: 1 })).body.error.message).toContain('unknown field')
-    expect((await bash('id', '../escape')).body.error.code).toBe('INVALID_INPUT')
+    expect((await call(SHELL, { command: 'id' })).body.error.code).toBe('INVALID_INPUT')
+    expect((await call(SHELL, { command: 'id', workdir: join(work, 'gone') })).body.error.code).toBe('INVALID_INPUT')
+    expect((await call(SHELL, { command: 'id', workdir: work, timeout: 1 })).body.error.message).toContain('unknown field')
+    expect((await call(SHELL, { command: 'id', workdir: work, id: '../escape' })).body.error.code).toBe('INVALID_INPUT')
     expect((await call('job_output', { id: 'missing' })).status).toBe(404)
     expect((await call('write', { file_path: join(work, 'big'), content: 'x'.repeat(3_000) })).status).toBe(413)
     expect((await call('read', { file_path: join(work, 'gone') })).body.isError).toBe(true)
@@ -255,7 +260,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     }
   })
 
-  it('runs a repeated id once and lets output be read again', async () => {
+  posix('runs a repeated id once and lets output be read again', async () => {
     await boot()
     const command = 'echo run >> count; printf "héllo\\n"; echo problem >&2; exit 3'
     const replies = await Promise.all([bash(command, 'step-1'), bash(command, 'step-1')])
@@ -280,7 +285,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect((await call('job_output', { id: 'step-1', offset: 999 })).status).toBe(400)
   })
 
-  it('keeps a command running across an orderly restart', async () => {
+  posix('keeps a command running across an orderly restart', async () => {
     await boot()
     await bash('echo before; sleep 2; echo after', 'long')
     await vi.waitFor(async () => { expect((await call('job_output', { id: 'long' })).body.text).toBe('before\n') }, { timeout: 5_000 })
@@ -291,7 +296,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect((await call('job_list', {})).body).toMatchObject({ total: 1, jobs: [{ id: 'long', status: 'exited', exitCode: 0 }] })
   })
 
-  it('kills a command with its children', async () => {
+  posix('kills a command with its children', async () => {
     await boot({ killGraceMs: 300 })
     await bash('trap "" TERM; sleep 61.7 & echo ready; wait; sleep 61.7', 'stuck')
     await vi.waitFor(async () => { expect((await call('job_output', { id: 'stuck' })).body.text).toBe('ready\n') }, { timeout: 5_000 })
@@ -299,7 +304,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect(spawnSync('pgrep', ['-f', 'sleep 61.7']).status).toBe(1)
   })
 
-  it('types an input once, across an executor restart and after the command ended', async () => {
+  posix('types an input once, across an executor restart and after the command ended', async () => {
     await boot()
     await terminal('test -t 0 && echo tty; read -p "Name: " n; read -s -p "Password: " p; echo; echo "hi $n ${#p}"; read x; exit 7', 'ask')
     await shows('ask', /tty\nName:$/)
@@ -325,7 +330,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     }
   })
 
-  it('shows the redrawn screen and presses keys the way the program expects', async () => {
+  posix('shows the redrawn screen and presses keys the way the program expects', async () => {
     await boot()
     await writeFile(join(work, 'menu.cjs'), `
       process.stdin.setRawMode(true)
@@ -344,7 +349,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     await call('job_kill', { id: 'menu' })
   })
 
-  it('kills everything started inside a terminal', async () => {
+  posix('kills everything started inside a terminal', async () => {
     await boot({ killGraceMs: 300 })
     await terminal('bash --norc -i', 'shell')
     await shows('shell', /\$$/)
@@ -354,7 +359,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect(spawnSync('pgrep', ['-f', '^sleep 6(3.9|4.1)']).status).toBe(1)
   })
 
-  it('returns results in the same reply when asked to wait', async () => {
+  posix('returns results in the same reply when asked to wait', async () => {
     await boot()
     const quick = await call('bash', { command: 'sleep 0.3; echo done; exit 4', workdir: work, wait_ms: 10_000 })
     expect(quick.body).toMatchObject({ started: true, text: 'done\n', complete: true, job: { status: 'exited', exitCode: 4 } })
@@ -379,7 +384,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect((await call('job_output', { id: 'slow', wait_ms: 600_001 })).status).toBe(400)
   })
 
-  it('offers the same tools to MCP clients', async () => {
+  posix('offers the same tools to MCP clients', async () => {
     await boot()
     const connect = async (bearer: string): Promise<Client> => {
       const client = new Client({ name: 'test', version: '1' })
@@ -423,7 +428,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     }
   })
 
-  it('refuses input that cannot be typed', async () => {
+  posix('refuses input that cannot be typed', async () => {
     await boot()
     await bash('sleep 1', 'plain')
     for (const [id, input] of [
@@ -435,7 +440,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     expect((await terminal('sleep 1', 'plain')).body.error.code).toBe('JOB_ID_CONFLICT')
   })
 
-  it('reports an unknown outcome when the command vanished', async () => {
+  posix('reports an unknown outcome when the command vanished', async () => {
     await boot()
     await bash('sleep 62.3', 'vanished')
     const record = join(home, 'state', 'jobs', 'vanished', 'process.json')
@@ -458,9 +463,112 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     await expect(boot({ host: '0.0.0.0' })).rejects.toThrow('needs TLS')
     expect(process.exitCode).toBe(1)
     await stop()
-    await expect(boot({ startupTimeoutMs: 100 }, false)).rejects.toThrow('tools did not load: bash')
+    await expect(boot({ startupTimeoutMs: 100 }, false)).rejects.toThrow(windows ? 'tools did not load: read' : 'tools did not load: bash')
     await stop()
+    // Windows files have no mode; the executor closes the file itself there.
+    if (windows) return
     await writeFile(join(home, 'token'), 'x'.repeat(40), { mode: 0o644 })
     await expect(boot()).rejects.toThrow('chmod 600')
+  })
+})
+
+describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
+  const pwsh = (command: string, input: object = {}): Promise<Reply> => call('pwsh', { command, workdir: work, ...input })
+  const running = async (marker: string): Promise<boolean> => {
+    // The query's own command line must not match, so the marker is split there.
+    const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command',
+      `@(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ('*' + '${marker.slice(0, 5)}' + '${marker.slice(5)}' + '*') }).Count`])
+    return Number(stdout.trim()) > 0
+  }
+
+  it('offers pwsh in place of bash and says so', async () => {
+    await boot()
+    const listing = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
+    expect(listing.tools.map(tool => tool.name)).toContain('pwsh')
+    expect(listing.tools.map(tool => tool.name)).not.toContain('bash')
+    expect(listing.guide).toContain('PowerShell')
+    const refused = await call('bash', { command: 'echo hi > made', workdir: work })
+    expect(refused.body.error).toMatchObject({ code: 'UNKNOWN_TOOL', message: expect.stringContaining('use the pwsh tool') as string })
+    expect(await readdir(work)).toEqual([])
+  })
+
+  it('refuses paths without a drive', async () => {
+    await boot()
+    for (const path of ['\\Windows', '/Windows', 'C:Windows', 'Windows']) {
+      expect((await call('read', { file_path: path })).body.error.code).toBe('INVALID_INPUT')
+      expect((await call('glob', { pattern: '*', path })).body.error.code).toBe('INVALID_INPUT')
+      expect((await pwsh('1', { workdir: path })).body.error.code).toBe('INVALID_INPUT')
+    }
+  })
+
+  it('closes the token and the job records to other users', async () => {
+    await boot()
+    for (const path of [join(home, 'token'), join(home, 'state'), join(home, 'state', 'jobs')]) {
+      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command',
+        `(Get-Acl -LiteralPath '${path}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`])
+      const ids = new Set(stdout.trim().split(/\s+/))
+      expect(ids.size).toBe(2)
+      expect(ids).toContain('S-1-5-18')
+    }
+  })
+
+  it('runs a command once and returns its text and exit code', async () => {
+    await boot()
+    const input = { id: 'once', wait_ms: 30_000 }
+    const command = "Add-Content count ran; [Console]::Error.WriteLine('bad'); Write-Output '\u4F60\u597D \"q\"'; exit 3"
+    const first = (await pwsh(command, input)).body
+    expect(first).toMatchObject({ started: true, complete: true, job: { status: 'exited', exitCode: 3 } })
+    expect(first.text.replaceAll('\r', '')).toBe('bad\n\u4F60\u597D "q"\n')
+    expect((await pwsh(command, input)).body).toMatchObject({ started: false, text: first.text })
+    expect((await readFile(join(work, 'count'), 'utf8')).trim()).toBe('ran')
+  })
+
+  it('keeps commands and terminals running across an executor restart', async () => {
+    await boot()
+    await pwsh('Write-Output first; Start-Sleep 6; Write-Output last', { id: 'long' })
+    await pwsh("$n = Read-Host 'Name'; Write-Output \"hi $n\"", { id: 'ask', tty: true })
+    await shows('ask', /Name:/)
+    await stop()
+    await boot()
+    expect((await call('job_output', { id: 'long' })).body.job.status).toBe('running')
+    const typed = (await type('ask', '1', { text: 'bob', keys: ['enter'], wait_ms: 20_000 })).body
+    expect(typed.screen?.text).toContain('hi bob')
+    expect((await type('ask', '1', { text: 'bob', keys: ['enter'] })).body.repeated).toBe(true)
+    expect((await call('job_output', { id: 'long', wait_ms: 20_000 })).body.text).toMatch(/first\s+last/)
+  })
+
+  it('presses keys and hides a typed password', async () => {
+    await boot()
+    await pwsh("$p = Read-Host 'Password' -AsSecureString; Write-Output \"length $($p.Length)\"; $k = [Console]::ReadKey($true); Write-Output \"key $($k.Key)\"", { id: 'keys', tty: true })
+    await shows('keys', /Password:/)
+    await type('keys', '1', { text: 'hunter2', keys: ['enter'] })
+    await shows('keys', /length 7/)
+    await type('keys', '2', { keys: ['down'] })
+    expect((await shows('keys', /key/)).text).toContain('key DownArrow')
+    expect((await call('job_output', { id: 'keys', wait_ms: 20_000 })).body.job).toMatchObject({ status: 'exited', exitCode: 0 })
+    for (const file of await readdir(join(home, 'state', 'jobs', 'keys'))) {
+      expect(await readFile(join(home, 'state', 'jobs', 'keys', file), 'utf8')).not.toContain('hunter2')
+    }
+  })
+
+  it('stops a command with its children, with and without a terminal', async () => {
+    await boot()
+    for (const tty of [false, true]) {
+      const marker = `mark${tty ? 'tty' : 'raw'}${process.pid}`
+      await pwsh(`powershell.exe -NoProfile -Command "Start-Sleep 300 # ${marker}"`, { id: marker, tty })
+      await vi.waitFor(async () => { expect(await running(marker)).toBe(true) }, { timeout: 20_000, interval: 500 })
+      expect((await call('job_kill', { id: marker })).body.job.status).toBe('exited')
+      await vi.waitFor(async () => { expect(await running(marker)).toBe(false) }, { timeout: 10_000, interval: 500 })
+    }
+  })
+
+  it('reports an unknown outcome when the runner vanished', async () => {
+    await boot()
+    await pwsh('Start-Sleep 300', { id: 'gone' })
+    const { runnerPid } = await vi.waitFor(async () =>
+      JSON.parse(await readFile(join(home, 'state', 'jobs', 'gone', 'process.json'), 'utf8')) as { runnerPid: number }, { timeout: 10_000 })
+    expect((await call('job_output', { id: 'gone' })).body.job.status).toBe('running')
+    await promisify(execFile)('taskkill', ['/PID', String(runnerPid), '/T', '/F'])
+    await vi.waitFor(async () => { expect((await call('job_output', { id: 'gone' })).body.job.status).toBe('unknown') }, { timeout: 5_000 })
   })
 })

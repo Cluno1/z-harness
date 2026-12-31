@@ -1,6 +1,7 @@
 /** The detached process that owns one command, so the command outlives the executor. */
 
 import { createRequire } from 'node:module'
+import { shellProgram } from './platform.ts'
 import { KEYS } from './terminal.ts'
 
 const { resolve } = createRequire(import.meta.url)
@@ -8,13 +9,15 @@ const { resolve } = createRequire(import.meta.url)
 /**
  * CommonJS source written beside the job records and run with plain Node.
  * `node runner.cjs <job directory>` detaches a copy of itself and returns once
- * that copy exists; the copy runs the command and records its outcome. A command
+ * that copy exists; the copy, started with `run`, runs the command and records its
+ * outcome. On Windows the executor starts the copy directly. A command
  * with a terminal also gets a loopback listener for input and screen reads.
  * @returns the source, naming the terminal modules by absolute path.
  */
 export const runnerSource = (): string => `'use strict'
 const MODULES = ${JSON.stringify({ pty: resolve('node-pty'), xterm: resolve('@xterm/headless') })}
 const KEYS = ${JSON.stringify(KEYS)}
+const SHELL = ${JSON.stringify(shellProgram())}
 ${RUNNER_BODY}`
 
 const RUNNER_BODY = String.raw`
@@ -22,13 +25,23 @@ const { spawn, execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const [dir, mode] = process.argv.slice(2)
+const WINDOWS = process.platform === 'win32'
 const save = (name, value) => {
   const temporary = path.join(dir, name + '.' + process.pid + '.tmp')
   const fd = fs.openSync(temporary, 'wx', 0o600)
   fs.writeSync(fd, JSON.stringify(value))
   fs.fsyncSync(fd)
   fs.closeSync(fd)
-  fs.renameSync(temporary, path.join(dir, name))
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(temporary, path.join(dir, name))
+      return
+    } catch (error) {
+      // Windows refuses for a moment while another program, such as a virus scanner, has the file open.
+      if (!WINDOWS || attempt === 100) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  }
 }
 const runTerminal = (request, output, identity) => {
   const crypto = require('node:crypto')
@@ -102,7 +115,9 @@ const runTerminal = (request, output, identity) => {
   server.listen(0, '127.0.0.1', () => {
     try {
       const pty = require(MODULES.pty)
-      child = pty.spawn('bash', ['-c', request.command], { name: 'xterm-256color', cols: COLUMNS, rows: ROWS, cwd: request.workdir, encoding: null })
+      child = pty.spawn(SHELL.file, [...SHELL.ttyArgs, SHELL.prefix + request.command], {
+        name: 'xterm-256color', cols: COLUMNS, rows: ROWS, cwd: request.workdir, ...WINDOWS ? { useConptyDll: true } : { encoding: null },
+      })
     } catch (error) {
       end({ exitCode: null, signal: null, error: error.message })
       return
@@ -120,10 +135,27 @@ const runTerminal = (request, output, identity) => {
         end(name === undefined ? { exitCode, signal: null } : { exitCode: null, signal: name[0] })
       })
     })
-    save('process.json', { runnerPid: process.pid, commandPid: child.pid, identity, terminal: { port: server.address().port, token, device: child.ptsName } })
+    const record = () => {
+      // Windows starts the command a moment later and reports no id until then.
+      if (child.pid > 0) save('process.json', { runnerPid: process.pid, commandPid: child.pid, identity, terminal: { port: server.address().port, token, device: child.ptsName } })
+      else setTimeout(record, 10)
+    }
+    record()
   })
 }
-const main = () => {
+// What tells this process from a later one with the same id: its start time, or on Windows a pipe only it holds.
+const identify = async () => {
+  if (!WINDOWS) return execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8' }).trim()
+  const name = '\\\\.\\pipe\\dsh-tool-executor-' + require('node:crypto').randomUUID()
+  const server = require('node:net').createServer((socket) => {
+    socket.on('error', () => {})
+    socket.destroy()
+  })
+  await new Promise((resolve) => { server.listen(name, resolve) })
+  server.unref()
+  return name
+}
+const main = async () => {
   if (mode !== 'run') {
     const copy = spawn(process.execPath, [__filename, dir, 'run'], { detached: true, stdio: 'ignore' })
     copy.on('error', (error) => { console.error(error.message); process.exit(1) })
@@ -131,12 +163,14 @@ const main = () => {
   } else {
     const request = JSON.parse(fs.readFileSync(path.join(dir, 'request.json'), 'utf8'))
     const output = fs.openSync(path.join(dir, 'output.log'), 'a', 0o600)
-    const identity = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8' }).trim()
+    const identity = await identify()
     if (request.tty === true) {
       runTerminal(request, output, identity)
       return
     }
-    const child = spawn('bash', ['-c', request.command], { cwd: request.workdir, detached: true, stdio: ['ignore', output, output] })
+    const child = spawn(SHELL.file, [...SHELL.args, SHELL.prefix + request.command], {
+      cwd: request.workdir, env: { ...process.env, ...SHELL.env }, detached: !WINDOWS, windowsHide: true, stdio: ['ignore', output, output],
+    })
     let ended = false
     const end = (outcome) => {
       if (ended) return

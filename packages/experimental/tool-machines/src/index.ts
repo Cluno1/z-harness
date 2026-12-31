@@ -35,7 +35,7 @@ export interface Config extends Timing {
   machinesFile: string
   /** Absolute directory for unfinished work and check history. */
   stateDir: string
-  /** How long `bash` waits for a command before leaving it in the background. */
+  /** How long `bash` and `pwsh` wait for a command before leaving it in the background. */
   foregroundMs: number
   /** Limit for one file or search call. */
   callTimeoutMs: number
@@ -157,8 +157,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ...[...machines.values()].map(({ entry }) => `- ${entry.name}${entry.description === undefined ? '' : `: ${entry.description}`}`),
       'Choose the machine yourself; the user does not think in machines. Do not ask which machine to use. Ask only when you cannot tell what the user means, such as two projects with the same name.',
       'A command for an offline machine is registered and starts once, by itself, when the machine is back. Never start it a second time.',
+      'Run commands with bash, or with pwsh on a machine whose operating system is win32; machine_list tells which. Paths there look like C:\\src.',
       'Prefer one script that does several steps over many small commands.',
-      'For a program that asks questions or shows a menu, call bash with tty: true and answer with machine_input. Use plain bash for everything else.',
+      'For a program that asks questions or shows a menu, call bash or pwsh with tty: true and answer with machine_input. Leave tty out for everything else.',
       'When such a program asks for a password, ask the user for it at once, naming the program and the machine; the program waits until you type it. Type what they give you with machine_input, only into the prompt that asks for it. Never repeat it and never put it in a command or a file.',
     ].join('\n'),
     retirement: 'The machine tools are no longer available. Their guidance no longer applies.',
@@ -278,13 +279,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     execute: async (args, exec) => (await remote('grep', args, exec)).text,
   }))
 
-  ctx.tools.register(defineTool({
-    name: 'bash',
+  for (const [shell, label] of [['bash', 'bash'], ['pwsh', 'PowerShell']] as const) ctx.tools.register(defineTool({
+    name: shell,
     host: 'independent',
-    description: `Run a bash command on a machine. A command that takes longer than ${Math.round(config.foregroundMs / 1_000)} seconds continues as a background job; you are notified when it finishes, and read it with job_output.`,
+    description: `Run a ${label} command on a ${shell === 'pwsh' ? 'Windows machine' : 'macOS or Linux machine'}. A command that takes longer than ${Math.round(config.foregroundMs / 1_000)} seconds continues as a background job; you are notified when it finishes, and read it with job_output.`,
     parameters: {
       machine,
-      command: { type: 'string', required: true, description: 'The bash command to execute.' },
+      command: { type: 'string', required: true, description: `The ${label} command to execute.` },
       workdir: { type: 'string', required: true, description: 'Absolute directory on that machine to run in.' },
       description: { type: 'string', required: true, description: 'What the command does, in 5-10 words, shown to the user.' },
       run_in_background: { type: 'boolean', description: 'Return a job id at once, for servers and other commands that do not end.' },
@@ -295,6 +296,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const agent = owner(exec)
       const id = work.start(agent, {
         kind: 'command', machine: args.machine, command: args.command, workdir: args.workdir, description: args.description,
+        ...shell === 'pwsh' ? { shell } : {},
         ...args.tty === true ? { tty: true as const } : {},
       })
       if (args.run_in_background === true) return `Started as background job ${id} on ${args.machine}.`

@@ -1,11 +1,11 @@
 /** Reads an image file and returns its bytes, unchanged unless the caller asks for a crop or compression. */
 
 import { readFile, stat } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import { createLazyRequire } from '@deepseek-ai/dsh-lazy-require'
 import type sharp from 'sharp'
 import type { Metadata } from 'sharp'
 import { ExecutorError } from './errors.ts'
+import { fullPath } from './platform.ts'
 
 const requireSharp = createLazyRequire<typeof sharp>('sharp', import.meta.url)
 
@@ -43,7 +43,7 @@ function viewedSize({ width, height, orientation }: Metadata): Size {
 }
 
 function checkOptions({ file_path, crop, compress }: ImageRequest): void {
-  if (!isAbsolute(file_path)) throw new ExecutorError('INVALID_INPUT', 'file_path must be an absolute path')
+  fullPath(file_path, 'file_path')
   if (crop !== undefined && (crop.width === 0 || crop.height === 0)) throw new ExecutorError('INVALID_INPUT', 'crop.width and crop.height must be at least 1')
   if (compress === undefined) return
   const { max_side, quality, format } = compress

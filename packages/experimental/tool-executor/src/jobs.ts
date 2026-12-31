@@ -2,11 +2,12 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { ExecutorError } from './errors.ts'
+import { killTree, pipeExists, replaceFile, restrict, WINDOWS } from './platform.ts'
 import { runnerSource } from './runner.ts'
 import { askTerminal } from './terminal.ts'
 import type { TerminalAddress, TerminalInput, TerminalReply, TerminalScreen } from './terminal.ts'
@@ -70,8 +71,8 @@ interface StoredProcess {
 }
 interface StoredExit { readonly exitCode: number | null; readonly signal: string | null; readonly error?: string; readonly endedAt: string }
 
-/** Start a command through the shell tool; resolves once its runner process exists. */
-export type Launch = (command: string, request: JobRequest) => Promise<void>
+/** Start `node <runner> <dir>` for a request; resolves once the runner process exists. */
+export type Launch = (runner: string, dir: string, request: JobRequest) => Promise<void>
 
 async function readJson<T>(path: string): Promise<T | undefined> {
   try {
@@ -91,10 +92,8 @@ async function saveJson(path: string, value: unknown): Promise<void> {
   } finally {
     await file.close()
   }
-  await rename(temporary, path)
+  await replaceFile(temporary, path)
 }
-
-const quote = (value: string): string => `'${value.replaceAll("'", String.raw`'\''`)}'`
 
 async function processesOn(device: string): Promise<number[]> {
   try {
@@ -141,10 +140,12 @@ export class JobStore {
    */
   static async open(root: string, launch: Launch, killGraceMs: number): Promise<JobStore> {
     await mkdir(join(root, 'jobs'), { recursive: true, mode: 0o700 })
+    // Job records hold output and the keys to running terminals.
+    if (WINDOWS) await restrict(root)
     const runner = join(root, 'runner.cjs')
     const temporary = `${runner}.${randomUUID()}.tmp`
     await writeFile(temporary, runnerSource(), { mode: 0o600 })
-    await rename(temporary, runner)
+    await replaceFile(temporary, runner)
     return new JobStore(join(root, 'jobs'), runner, launch, killGraceMs)
   }
 
@@ -176,7 +177,7 @@ export class JobStore {
       const stored: StoredRequest = { ...request, startedAt: new Date().toISOString() }
       await saveJson(join(dir, 'request.json'), stored)
       try {
-        await this.launch([process.execPath, this.runner, dir].map(quote).join(' '), request)
+        await this.launch(this.runner, dir, request)
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         throw new ExecutorError('LAUNCH_FAILED', `the command may not have started; check job ${jobId}: ${reason}`)
@@ -367,7 +368,7 @@ export class JobStore {
   }
 
   /**
-   * Stop a command and everything in its process group.
+   * Stop a command and everything in its process group, or on Windows its descendants.
    * @param id - job id.
    * @returns its state after the request.
    */
@@ -400,8 +401,9 @@ export class JobStore {
     return join(this.root, id)
   }
 
-  /** A pid alone may have been reused, so its start time must match too. */
+  /** A pid alone may have been reused, so the runner's identity must match too. */
   private async alive(target: StoredProcess): Promise<boolean> {
+    if (WINDOWS) return pipeExists(target.identity)
     try {
       const { stdout } = await run('ps', ['-o', 'lstart=', '-p', String(target.runnerPid)], { env: { ...process.env, LC_ALL: 'C' } })
       return stdout.trim() === target.identity
@@ -413,8 +415,12 @@ export class JobStore {
   }
 
   private async signal(target: StoredProcess, signal: NodeJS.Signals): Promise<void> {
+    if (WINDOWS) {
+      await killTree(target.commandPid)
+      return
+    }
     // An interactive shell gives each of its commands a process group; the terminal is what they share.
-    const others = target.terminal === undefined ? [] : await processesOn(target.terminal.device)
+    const others = target.terminal?.device === undefined ? [] : await processesOn(target.terminal.device)
     for (const pid of [-target.commandPid, ...others]) {
       try {
         process.kill(pid, signal)
