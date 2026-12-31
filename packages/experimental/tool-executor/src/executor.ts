@@ -5,6 +5,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ExecutorError } from './errors.ts'
 import { VersionedFiles } from './files.ts'
+import { readImage } from './images.ts'
+import type { ImageRequest } from './images.ts'
 import { JobStore } from './jobs.ts'
 import { callNative, custom, native, resultText, withReadVersion, withVersion } from './tools.ts'
 import type { CallResult, ExecutorTool, Input, ToolDescription } from './tools.ts'
@@ -23,6 +25,25 @@ export interface ExecutorLimits {
 export interface ToolListing extends ToolDescription {
   readonly name: string
 }
+
+/** Not DSH's `read_image`: that one also puts the image into a Session, so it refuses to run without a model. */
+const image = custom<ImageRequest>({
+  description: 'Read a PNG, JPEG, WebP or GIF file and return it as base64. The bytes are the file\'s own unless crop or compress is given.',
+  fields: {
+    file_path: ['string', 'Absolute path of the image.'],
+    max_bytes: ['integer', 'Refuse to return a larger image; default 10485760, 0 for no limit. Applies after crop and compress.'],
+    crop: ['object', 'Return only this part, in pixels of the original image. Lossless unless compress is given.', {
+      x: ['integer', 'Left edge.'], y: ['integer', 'Top edge.'], width: ['integer', 'Width.'], height: ['integer', 'Height.'],
+    }, ['x', 'y', 'width', 'height']],
+    compress: ['object', 'Re-encode the image. Animations keep only their first frame.', {
+      max_side: ['integer', 'Shrink so that the longer side has at most this many pixels.'],
+      quality: ['integer', '1 to 100; default 80.'],
+      format: ['string', '"jpeg" or "webp"; default jpeg, or webp for an image with an alpha channel.'],
+    }, []],
+  },
+  required: ['file_path'],
+  run: readImage,
+})
 
 /** `bash`: DSH starts the command, the job store keeps it across lost connections and restarts. */
 const bash = (jobs: JobStore): ExecutorTool => custom<{ command: string; workdir: string; id?: string; description?: string }>({
@@ -82,6 +103,7 @@ export class ToolExecutor {
     // Only tools listed here are offered; a DSH tool is added after checking that it works without a Session.
     return new ToolExecutor({
       read: withReadVersion(files, native(ctx, 'read')),
+      read_image: image,
       glob: native(ctx, 'glob', { absolute: 'path' }),
       grep: native(ctx, 'grep', { absolute: 'path' }),
       write: withVersion(files, native(ctx, 'write')),

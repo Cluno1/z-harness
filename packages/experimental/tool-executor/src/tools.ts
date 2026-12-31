@@ -121,26 +121,50 @@ export function withVersion(files: VersionedFiles, tool: ExecutorTool): Executor
   }
 }
 
+/** One input field: a plain value, or an object with fields of its own. */
+export type Field =
+  | readonly ['string' | 'integer', string]
+  | readonly ['object', string, Fields, readonly string[]]
+
+/** Input fields by name; they produce the JSON Schema and check the input. */
+export interface Fields { readonly [name: string]: Field }
+
 /** Definition of a tool the executor implements itself. */
 export interface CustomTool<I> {
   readonly description: string
-  /** Field types and descriptions; they produce the JSON Schema and check the input. */
-  readonly fields: Readonly<Record<string, readonly ['string' | 'integer', string]>>
+  readonly fields: Fields
   readonly required: readonly (keyof I & string)[]
-  /** Runs with checked input and returns the result's fields. */
+  /** Runs with checked input and returns the result's fields; `isError: true` among them reports a failure. */
   run(input: I): Promise<object>
 }
 
 /** Reject unknown and mistyped fields, so a misspelled option never runs with other behavior. */
-function checkFields<I>({ fields, required }: CustomTool<I>, input: Input): void {
+function checkFields(fields: Fields, required: readonly string[], input: Input, prefix = ''): void {
   for (const [key, value] of Object.entries(input)) {
-    const kind = Object.hasOwn(fields, key) ? fields[key]?.[0] : undefined
-    if (kind === undefined) throw new ExecutorError('INVALID_INPUT', `unknown field: ${key}`)
-    const valid = kind === 'string' ? typeof value === 'string' : Number.isSafeInteger(value) && (value as number) >= 0
-    if (!valid) throw new ExecutorError('INVALID_INPUT', `${key} must be a ${kind === 'string' ? 'string' : 'non-negative integer'}`)
+    const label = `${prefix}${key}`
+    const field = Object.hasOwn(fields, key) ? fields[key] : undefined
+    if (field === undefined) throw new ExecutorError('INVALID_INPUT', `unknown field: ${label}`)
+    if (field[0] === 'object') {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new ExecutorError('INVALID_INPUT', `${label} must be an object`)
+      checkFields(field[2], field[3], value as Input, `${label}.`)
+      continue
+    }
+    const valid = field[0] === 'string' ? typeof value === 'string' : Number.isSafeInteger(value) && (value as number) >= 0
+    if (!valid) throw new ExecutorError('INVALID_INPUT', `${label} must be a ${field[0] === 'string' ? 'string' : 'non-negative integer'}`)
   }
   for (const key of required) {
-    if (input[key] === undefined || input[key] === '') throw new ExecutorError('INVALID_INPUT', `${key} is required`)
+    if (input[key] === undefined || input[key] === '') throw new ExecutorError('INVALID_INPUT', `${prefix}${key} is required`)
+  }
+}
+
+function objectSchema(fields: Fields, required: readonly string[]): object {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: Object.fromEntries(Object.entries(fields).map(([key, field]) => [
+      key, field[0] === 'object' ? { ...objectSchema(field[2], field[3]), description: field[1] } : { type: field[0], description: field[1] },
+    ])),
+    required,
   }
 }
 
@@ -153,15 +177,10 @@ export function custom<I>(tool: CustomTool<I>): ExecutorTool {
   return {
     describe: () => ({
       description: tool.description,
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: Object.fromEntries(Object.entries(tool.fields).map(([key, [type, description]]) => [key, { type, description }])),
-        required: tool.required,
-      },
+      parameters: objectSchema(tool.fields, tool.required),
     }),
     async call(input) {
-      checkFields(tool, input)
+      checkFields(tool.fields, tool.required, input)
       return { isError: false, ...await tool.run(input as I) }
     },
   }

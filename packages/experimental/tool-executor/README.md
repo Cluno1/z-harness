@@ -23,9 +23,16 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
 |---|---|
 | `read`, `glob`, `grep` | DSH tools with absolute paths; `read` also returns the file's `version` |
 | `write`, `edit` | DSH tools; changing an existing file requires the `version` that was read, and creating a file requires that none exists |
+| `read_image` | Returns an image file as base64 in `image.data`, byte for byte unless `crop` or `compress` is given |
 | `bash` | Starts a background job and returns its id; repeating an `id` returns the same job without running it again |
 | `job_output` | Returns job state and output from a byte `offset`; the same offset can be read again |
 | `job_list`, `job_kill` | List jobs; stop a job and its child processes |
+
+`read_image` accepts PNG, JPEG, WebP and GIF. `max_bytes` limits the returned image, not the file: 10 MB by default, `0` for no limit; a larger one is refused with `RESULT_TOO_LARGE`. `crop` uses pixels of the original image and stays lossless. `compress` takes `max_side`, `quality` and `format`. Either one keeps only the first frame of an animation.
+
+```json
+{ "tool": "read_image", "input": { "file_path": "/src/shot.png", "crop": { "x": 0, "y": 0, "width": 800, "height": 600 }, "compress": { "max_side": 400 } } }
+```
 
 `GET /v1/info` returns the machine's platform, architecture, host name and home directory, and serves as a liveness check.
 
@@ -50,6 +57,7 @@ Nothing here enters a request prefix, so provider cache reuse is unaffected.
 ## Known Limitations and Deferred Work
 
 - Commands can change files without a version check, and another program can change a file in the instant between the check and the write.
+- An image travels as base64 inside JSON, so an image of several hundred megabytes fails even with `max_bytes: 0`.
 - `apply_patch` is not offered, because the version check covers one file per call.
 - Job records and output are kept until deleted by hand, and output size is not limited.
 - A service manager that kills the whole process group or cgroup when it stops the executor also kills running commands.

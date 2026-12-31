@@ -25,6 +25,9 @@
     },
     {
       "path": "../../util/error"
+    },
+    {
+      "path": "../../util/lazy-require"
     }
   ]
 }

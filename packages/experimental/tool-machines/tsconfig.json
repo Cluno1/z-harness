@@ -31,6 +31,12 @@
     },
     {
       "path": "../../util/error"
+    },
+    {
+      "path": "../../util/brand"
+    },
+    {
+      "path": "../../attachment/attachment"
     }
   ]
 }

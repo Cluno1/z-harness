@@ -28,6 +28,7 @@ The bundle switches off DSH's own desktop control, so the hub never starts a nat
 | Tool | Behavior |
 |---|---|
 | `read`, `write`, `edit`, `glob`, `grep` | Act on the named machine. An existing file can be changed only after the Agent read it, and only if it did not change since |
+| `read_image` | Shows an image of the named machine to the model, optionally cropped or compressed there. Refused before any transfer when the model does not accept images |
 | `bash` | Returns the result of a short command; a longer one continues as a background job and wakes the Agent when it ends |
 | `machine_list` | Shows which machines are online now |
 | `machine_wait` | Wakes the Agent when a machine is online |
@@ -74,6 +75,7 @@ Append-only.
 
 ## Known Limitations and Deferred Work
 
+- The hub's attachment store shrinks images above about 4 million pixels or 4 MB and refuses files above 50 MB. The model is told when it sees a smaller version and can crop the original.
 - A running command is followed again when its Session opens. Until then the hub does not ask about it, and the machine keeps the result.
 - The file versions an Agent has seen are forgotten when its Session closes; it has to read a file again before changing it.
 - A result that arrived immediately before a hub crash may be missing from the Session; the machine still has it.

@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import { Machine, MachineRefusedError, MachineUnreachableError } from './client.ts'
 import type { MachineEntry } from './client.ts'
 import { WorkRecords } from './records.ts'
+import { registerReadImage } from './read-image.ts'
 import { RemoteWork } from './work.ts'
 import type { Timing } from './work.ts'
 
@@ -109,11 +110,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const pick = (machine: string): Machine => machines.get(machine) as Machine
 
   /** Call a file or search tool and turn every failure into advice the model can act on. */
-  const remote = async (
+  const remote = async <T extends object = { version?: string }>(
     tool: string, { machine, ...input }: { machine: string }, exec: ToolExecution, changes = false,
-  ): Promise<{ text: string; version?: string }> => {
+  ): Promise<T & { text: string }> => {
     try {
-      const reply = await pick(machine).call<{ text: string; version?: string; isError?: boolean }>(
+      const reply = await pick(machine).call<T & { text: string; isError?: boolean }>(
         tool, input, config.callTimeoutMs, exec.signal,
       )
       if (reply.isError === true) throw new HarnessError(reply.text, 'MACHINE_TOOL_FAILED')
@@ -208,6 +209,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       return text
     },
   }))
+
+  registerReadImage(ctx, { machine, file_path: filePath }, (args, exec) => remote('read_image', args, exec))
 
   const change = async (tool: 'write' | 'edit', args: { machine: string; file_path: string }, exec: ToolExecution): Promise<string> => {
     const known = seen(exec)

@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
@@ -18,6 +19,7 @@ import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
+import type { ReplyImage } from '../src/images.ts'
 import * as Executor from '../src/index.ts'
 
 interface Body {
@@ -28,6 +30,7 @@ interface Body {
   complete?: boolean
   nextOffset: number
   job: { status: string; exitCode?: number }
+  image: ReplyImage
   error: { code: string; message: string }
 }
 interface Reply { status: number; body: Body }
@@ -123,7 +126,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
 
     const listed = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
     expect(listed.tools.map(tool => tool.name)).toEqual(
-      ['read', 'glob', 'grep', 'write', 'edit', 'bash', 'job_output', 'job_list', 'job_kill'])
+      ['read', 'read_image', 'glob', 'grep', 'write', 'edit', 'bash', 'job_output', 'job_list', 'job_kill'])
     expect(Object.keys(listed.tools.find(tool => tool.name === 'write')!.parameters.properties)).toEqual(['file_path', 'content', 'version'])
 
     expect((await call('glob', { pattern: '*.txt', path: work })).body.text).toContain('a.txt')
@@ -167,6 +170,65 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
 
     const race = await Promise.all(['one', 'two'].map(content => call('write', { file_path, content, version: edited.version })))
     expect(race.map(reply => reply.status).sort()).toEqual([200, 409])
+  })
+
+  it('returns an image untouched unless asked to crop or compress it', async () => {
+    await boot()
+    const file_path = join(work, 'a.png')
+    // Left half red, right half blue.
+    const source = await sharp({ create: { width: 400, height: 200, channels: 3, background: '#f00' } })
+      .composite([{ input: { create: { width: 200, height: 200, channels: 3, background: '#00f' } }, left: 200, top: 0 }]).removeAlpha().png().toBuffer()
+    await writeFile(file_path, source)
+    const read = async (options: object = {}): Promise<Reply> => call('read_image', { file_path, ...options })
+    const { body } = await read()
+    expect(Buffer.from(body.image.data, 'base64').equals(source)).toBe(true)
+    expect(body.image).toMatchObject({ mediaType: 'image/png', width: 400, height: 200, bytes: source.length })
+
+    const small = (await read({ compress: { max_side: 100, quality: 50 } })).body.image
+    expect(small).toMatchObject({ mediaType: 'image/jpeg', width: 100, height: 50, original: { width: 400, height: 200, bytes: source.length } })
+    expect((await read({ compress: { max_side: 9000, format: 'webp' } })).body.image).toMatchObject({ mediaType: 'image/webp', width: 400 })
+
+    const part = (await read({ crop: { x: 300, y: 10, width: 500, height: 20 } })).body.image
+    expect(part).toMatchObject({ mediaType: 'image/png', width: 100, height: 20 })
+    expect([...(await sharp(Buffer.from(part.data, 'base64')).raw().toBuffer()).subarray(0, 3)]).toEqual([0, 0, 255])
+  })
+
+  it('limits the returned image, not the file', async () => {
+    await boot()
+    const file_path = join(work, 'noise.png')
+    const pixels = Buffer.from(Array.from({ length: 1900 * 1900 * 3 }, (_, index) => (index * 2654435761) >>> 24))
+    const source = await sharp(pixels, { raw: { width: 1900, height: 1900, channels: 3 } }).png({ compressionLevel: 0 }).toBuffer()
+    expect(source.length).toBeGreaterThan(10 * 1024 * 1024)
+    await writeFile(file_path, source)
+    const refused = await call('read_image', { file_path })
+    expect(refused).toMatchObject({ status: 413, body: { error: { code: 'RESULT_TOO_LARGE' } } })
+    expect(refused.body.error.message).toContain('1900x1900')
+    expect((await call('read_image', { file_path, max_bytes: 0 })).body.image.bytes).toBe(source.length)
+    expect((await call('read_image', { file_path, compress: { max_side: 300 } })).body.image.width).toBe(300)
+    expect((await call('read_image', { file_path, max_bytes: 10, compress: { max_side: 300 } })).status).toBe(413)
+  })
+
+  it('reports and crops a rotated photo as a viewer sees it', async () => {
+    await boot()
+    const file_path = join(work, 'photo.jpg')
+    await writeFile(file_path, await sharp({ create: { width: 300, height: 100, channels: 3, background: '#0f0' } }).withMetadata({ orientation: 6 }).jpeg().toBuffer())
+    expect((await call('read_image', { file_path })).body.image).toMatchObject({ width: 100, height: 300 })
+    expect((await call('read_image', { file_path, crop: { x: 0, y: 250, width: 100, height: 100 } })).body.image).toMatchObject({ width: 100, height: 50 })
+  })
+
+  it('refuses bad image requests and reports unreadable files', async () => {
+    await boot()
+    const file_path = join(work, 'a.png')
+    await writeFile(file_path, await sharp({ create: { width: 10, height: 10, channels: 3, background: '#fff' } }).png().toBuffer())
+    for (const options of [
+      { file_path: 'a.png' }, { compress: { size: 1 } }, { compress: 80 }, { compress: { quality: 0 } }, { compress: { max_side: 0 } },
+      { compress: { format: 'bmp' } }, { crop: { x: 0, y: 0, width: 5 } }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { crop: { x: 10, y: 0, width: 5, height: 5 } },
+    ]) expect(await call('read_image', { file_path, ...options }), JSON.stringify(options)).toMatchObject({ status: 400, body: { error: { code: 'INVALID_INPUT' } } })
+    await writeFile(join(work, 'text.png'), 'not an image')
+    await writeFile(join(work, 'a.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"/>')
+    for (const name of ['text.png', 'a.svg', 'missing.png', '.']) {
+      expect((await call('read_image', { file_path: join(work, name) })).body, name).toMatchObject({ isError: true })
+    }
   })
 
   it('runs a repeated id once and lets output be read again', async () => {

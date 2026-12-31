@@ -27,6 +27,7 @@ const STATUS: Readonly<Record<ExecutorError['code'], number>> = {
   JOB_ID_CONFLICT: 409,
   VERSION_REQUIRED: 409,
   VERSION_CONFLICT: 409,
+  RESULT_TOO_LARGE: 413,
   LAUNCH_FAILED: 500,
 }
 

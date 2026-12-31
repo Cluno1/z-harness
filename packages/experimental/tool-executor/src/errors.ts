@@ -10,6 +10,7 @@ export type ExecutorErrorCode =
   | 'JOB_ID_CONFLICT'
   | 'VERSION_REQUIRED'
   | 'VERSION_CONFLICT'
+  | 'RESULT_TOO_LARGE'
   | 'LAUNCH_FAILED'
 
 /** A request the executor refused; the tool did not take effect unless the message says otherwise. */

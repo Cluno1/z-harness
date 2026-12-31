@@ -3,18 +3,20 @@ import { createServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import LocalAttachmentStore from '@deepseek-ai/dsh-attachment-local'
 import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import type { JobId } from '@deepseek-ai/dsh-jobs'
 import LlmRuntime, { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, ModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
@@ -36,6 +38,11 @@ import * as ToolMachines from '../src/index.ts'
 /** A model that only acknowledges, keeping every request it was woken with. */
 class QuietModel extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
+  seesImages = true
+
+  override async resolveModel(provider: string, model: string): Promise<ModelInfo> {
+    return { ...await super.resolveModel(provider, model), inputModalities: this.seesImages ? ['text', 'image'] : ['text'] }
+  }
 
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
@@ -95,6 +102,7 @@ async function openHub(overrides: Partial<ToolMachines.Config> = {}): Promise<vo
   await ctx.plugin(AgentLoop, {})
   await ctx.plugin(LocalJobRegistry)
   await ctx.plugin(ToolJobs)
+  await ctx.plugin(LocalAttachmentStore, { dshHome: join(home, 'hub-home') })
   await ctx.plugin(ToolMachines, {
     machinesFile: join(home, 'machines.json'), stateDir: join(home, 'hub'),
     foregroundMs: 3_000, runningIntervalMs: 200, offlineIntervalMs: 200, offlineAfterMisses: 2, ...overrides,
@@ -115,14 +123,14 @@ async function closeHub(): Promise<void> {
 }
 
 let calls = 0
-async function call(name: string, args: object): Promise<{ isError: boolean; text: string }> {
+async function call(name: string, args: object): Promise<{ isError: boolean; text: string; blocks: string[] }> {
   const batch = await hub!.ctx.tools.execute({
     calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`c${calls += 1}`), name, arguments: JSON.stringify({ ...name === 'machine_list' ? {} : { machine: 'mac' }, ...args }) }],
     agent: hub!.agent,
     signal: new AbortController().signal,
   })
   const { result } = batch.results[0]!
-  return { isError: result.isError, text: result.content.map(block => block.type === 'text' ? block.text : '').join('') }
+  return { isError: result.isError, blocks: result.content.map(block => block.type), text: result.content.map(block => block.type === 'text' ? block.text : '').join('') }
 }
 
 const bash = (command: string, extra: object = {}): ReturnType<typeof call> =>
@@ -165,6 +173,25 @@ describe.skipIf(process.platform === 'win32')('tool machines', { timeout: 40_000
     expect((await bash('cat a.txt; exit 3')).text).toBe('two\n[exit code: 3]')
     expect(await unfinished()).toEqual([])
     expect((await call('read', { machine: 'other', file_path })).isError).toBe(true)
+  })
+
+  it('shows an image to a model that can see, and transfers nothing for one that cannot', async () => {
+    await online()
+    await openHub()
+    const file_path = join(work, 'big.png')
+    await writeFile(file_path, await sharp({ create: { width: 3000, height: 3000, channels: 3, background: '#0a0' } }).png().toBuffer())
+    const look = async (options: object = {}): Promise<{ text: string; blocks: string[] }> => {
+      const { text, blocks } = await call('read_image', { file_path, ...options })
+      return { text, blocks }
+    }
+    const whole = await look()
+    expect(whole.blocks).toEqual(['text', 'image'])
+    expect(whole.text).toMatch(/3000x3000.*Shown to you at 2048x2048; crop uses pixels of the original 3000x3000/)
+    expect((await look({ crop: { x: 100, y: 100, width: 50, height: 40 } })).text).toMatch(/50x40(?!.*Shown to you)/)
+    expect((await look({ max_bytes: 10 })).text).toContain('pass compress')
+    hub!.model.seesImages = false
+    await offline()
+    expect((await look()).text).toContain('does not accept images')
   })
 
   it('never overwrites content the Agent has not seen', async () => {
