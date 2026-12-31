@@ -1,0 +1,45 @@
+---
+description: "Serve DSH tools to any authenticated caller, without an Agent or a model."
+kind: "package-reference"
+---
+
+# @deepseek-ai/dsh-tool-executor
+
+## Summary
+
+Run this package on a machine to let any authenticated caller use its DSH tools over HTTP: a hub, another AI, a program or a command line. It holds no Agent, model or task state, and the same input is handled the same way for every caller. Commands survive a lost connection and an executor restart, and file changes are refused when the file changed after the caller read it. macOS and Linux only.
+
+## Use this package
+
+The package is a complete bundle. Create `$DSH_HOME/profiles/executor/package.json` with `{"private":true,"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-tool-executor"]}}}`, make the package resolvable from that directory, then run `dsh --profile executor`. The first start writes a random token to `$DSH_HOME/executor/token`.
+
+```sh
+curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:3920/v1/tools
+curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:3920/v1/call \
+  -d '{"tool":"bash","input":{"command":"make test","workdir":"/src/app","id":"build-42"}}'
+```
+
+| Tool | Behavior |
+|---|---|
+| `read`, `glob`, `grep` | DSH tools with absolute paths; `read` also returns the file's `version` |
+| `write`, `edit` | DSH tools; changing an existing file requires the `version` that was read, and creating a file requires that none exists |
+| `bash` | Starts a background job and returns its id; repeating an `id` returns the same job without running it again |
+| `job_output` | Returns job state and output from a byte `offset`; the same offset can be read again |
+| `job_list`, `job_kill` | List jobs; stop a job and its child processes |
+
+A refused call returns a 4xx status with `error.code`, such as `VERSION_CONFLICT` or `JOB_ID_CONFLICT`. A tool that ran and failed returns 200 with `isError: true`. A command's failure is its `exitCode`.
+
+`DSH_EXECUTOR_HOST` and `DSH_EXECUTOR_PORT` select the listener. A non-loopback address requires `tlsCertFile` and `tlsKeyFile`, or `allowPlaintext: true` on a network that already encrypts. **The token grants everything the executor's user can do on the machine.**
+
+## Understand the implementation
+
+`bash` launches a small detached runner through the DSH `bash` tool. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
+
+A file version is the SHA-256 of its bytes. Changes to one file run one at a time.
+
+## Known Limitations and Deferred Work
+
+- Commands can change files without a version check, and another program can change a file in the instant between the check and the write.
+- `apply_patch` is not offered, because the version check covers one file per call.
+- Job records and output are kept until deleted by hand, and output size is not limited.
+- A service manager that kills the whole process group or cgroup when it stops the executor also kills running commands.
