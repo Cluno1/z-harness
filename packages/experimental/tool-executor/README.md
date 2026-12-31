@@ -27,6 +27,8 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
 | `job_output` | Returns job state and output from a byte `offset`; the same offset can be read again |
 | `job_list`, `job_kill` | List jobs; stop a job and its child processes |
 
+`GET /v1/info` returns the machine's platform, architecture, host name and home directory, and serves as a liveness check.
+
 A refused call returns a 4xx status with `error.code`, such as `VERSION_CONFLICT` or `JOB_ID_CONFLICT`. A tool that ran and failed returns 200 with `isError: true`. A command's failure is its `exitCode`.
 
 `DSH_EXECUTOR_HOST` and `DSH_EXECUTOR_PORT` select the listener. A non-loopback address requires `tlsCertFile` and `tlsKeyFile`, or `allowPlaintext: true` on a network that already encrypts. **The token grants everything the executor's user can do on the machine.**
@@ -36,6 +38,14 @@ A refused call returns a 4xx status with `error.code`, such as `VERSION_CONFLICT
 `bash` launches a small detached runner through the DSH `bash` tool. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
 
 A file version is the SHA-256 of its bytes. Changes to one file run one at a time.
+
+## Model Experience
+
+None, as the executor runs without a model and registers nothing model-facing. A program that calls it decides what a model sees.
+
+#### KV Cache effect
+
+Nothing here enters a request prefix, so provider cache reuse is unaffected.
 
 ## Known Limitations and Deferred Work
 

@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock, ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -102,7 +103,7 @@ export class ToolExecutor {
     const jobs = await JobStore.open(limits.stateDir, async (command, request) => {
       const result = await ToolExecutor.native(ctx, 'bash', { command, description: request.description, workdir: request.workdir })
       const exitCode = (result as { value?: { exitCode?: unknown } }).value?.exitCode
-      if (result.isError || exitCode !== 0) throw new Error(text(result))
+      if (result.isError || exitCode !== 0) throw new HarnessError(text(result), 'EXECUTOR_LAUNCH_FAILED')
     }, limits.killGraceMs)
     return new ToolExecutor(ctx, jobs, limits)
   }
@@ -114,7 +115,7 @@ export class ToolExecutor {
   list(): ToolListing[] {
     const listed = ['read', 'glob', 'grep', 'write', 'edit'].map((name): ToolListing => {
       const tool = this.ctx.tools.get(name)
-      if (tool === undefined) throw new Error(`tool-executor: ${name} is no longer registered`)
+      if (tool === undefined) throw new HarnessError(`tool-executor: ${name} is no longer registered`, 'EXECUTOR_TOOL_MISSING')
       const changes = name === 'write' || name === 'edit'
       return {
         name,
@@ -185,7 +186,7 @@ export class ToolExecutor {
       signal: new AbortController().signal,
     })
     const settled = batch.results[0]
-    if (settled === undefined) throw new Error(`tool-executor: ${name} returned no result`)
+    if (settled === undefined) throw new HarnessError(`tool-executor: ${name} returned no result`, 'EXECUTOR_NO_RESULT')
     return settled.result
   }
 }

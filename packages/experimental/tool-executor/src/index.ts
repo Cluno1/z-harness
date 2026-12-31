@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { ToolRegistryUnavailableError } from '@deepseek-ai/dsh-tools'
@@ -56,6 +57,8 @@ export const Config: z<Config> = z.object({
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost'])
 
+const invalidConfig = (message: string): HarnessError => new HarnessError(`tool-executor: ${message}`, 'EXECUTOR_INVALID_CONFIG')
+
 async function loadToken(path: string): Promise<string> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   try {
@@ -63,9 +66,9 @@ async function loadToken(path: string): Promise<string> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
-  if (((await stat(path)).mode & 0o077) !== 0) throw new Error(`tool-executor: ${path} must not be accessible to other users (chmod 600)`)
+  if (((await stat(path)).mode & 0o077) !== 0) throw invalidConfig(`${path} must not be accessible to other users (chmod 600)`)
   const token = (await readFile(path, 'utf8')).trim()
-  if (token.length < 32) throw new Error(`tool-executor: the token in ${path} must have at least 32 characters`)
+  if (token.length < 32) throw invalidConfig(`the token in ${path} must have at least 32 characters`)
   return token
 }
 
@@ -82,7 +85,7 @@ async function toolsReady(ctx: Context, timeoutMs: number): Promise<void> {
   }
   const deadline = Date.now() + timeoutMs
   while (missing().length > 0) {
-    if (Date.now() >= deadline) throw new Error(`tool-executor: tools did not load: ${missing().join(', ')}`)
+    if (Date.now() >= deadline) throw invalidConfig(`tools did not load: ${missing().join(', ')}`)
     await new Promise(resolve => setTimeout(resolve, 50))
   }
 }
@@ -103,15 +106,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 }
 
 async function start(ctx: Context, config: Config): Promise<void> {
-  if (process.platform === 'win32') throw new Error('tool-executor: Windows is not supported yet')
+  if (process.platform === 'win32') throw invalidConfig('Windows is not supported yet')
   for (const key of ['stateDir', 'tokenFile'] as const) {
-    if (!isAbsolute(config[key])) throw new Error(`tool-executor: ${key} must be an absolute path`)
+    if (!isAbsolute(config[key])) throw invalidConfig(`${key} must be an absolute path`)
   }
   if ((config.tlsCertFile === undefined) !== (config.tlsKeyFile === undefined)) {
-    throw new Error('tool-executor: tlsCertFile and tlsKeyFile must be set together')
+    throw invalidConfig('tlsCertFile and tlsKeyFile must be set together')
   }
   if (!LOOPBACK.has(config.host) && config.tlsCertFile === undefined && !config.allowPlaintext) {
-    throw new Error(`tool-executor: listening on ${config.host} needs TLS, or allowPlaintext on a network that already encrypts`)
+    throw invalidConfig(`listening on ${config.host} needs TLS, or allowPlaintext on a network that already encrypts`)
   }
   await toolsReady(ctx, config.startupTimeoutMs)
   const executor = await ToolExecutor.create(ctx, config)

@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -108,14 +108,18 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     await writeFile(join(work, 'a.txt'), 'hello\n')
     const input = { file_path: join(work, 'a.txt') }
     const viaFetch = await call('read', input)
-    const viaCurl = JSON.parse((await promisify(execFile)('curl', [
+    const { stdout } = await promisify(execFile)('curl', [
       '-s', '-H', `Authorization: Bearer ${token}`, '-d', JSON.stringify({ tool: 'read', input }), `${url}/v1/call`,
-    ])).stdout) as unknown
-    expect(viaFetch.body).toEqual(viaCurl)
+    ])
+    expect(viaFetch.body).toEqual(JSON.parse(stdout))
     expect(viaFetch.body.text).toContain('hello')
     expect((await call('read', input, 'wrong')).status).toBe(401)
     expect((await fetch(`${url}/v1/tools`)).status).toBe(401)
     expect((await stat(join(home, 'token'))).mode & 0o777).toBe(0o600)
+
+    const info = await fetch(`${url}/v1/info`, { headers: { authorization: `Bearer ${token}` } })
+    expect(await info.json()).toMatchObject({ platform: process.platform, home: homedir() })
+    expect((await fetch(`${url}/v1/info`)).status).toBe(401)
 
     const listed = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
     expect(listed.tools.map(tool => tool.name)).toEqual(

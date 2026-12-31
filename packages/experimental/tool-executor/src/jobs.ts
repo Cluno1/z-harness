@@ -86,7 +86,10 @@ function wholeCharacters(bytes: Buffer): Buffer {
   for (let back = 1; back <= Math.min(3, bytes.length); back += 1) {
     const byte = bytes[bytes.length - back] as number
     if ((byte & 0xC0) === 0x80) continue
-    const length = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1
+    let length = 1
+    if (byte >= 0xF0) length = 4
+    else if (byte >= 0xE0) length = 3
+    else if (byte >= 0xC0) length = 2
     return length > back ? bytes.subarray(0, bytes.length - back) : bytes
   }
   return bytes

@@ -39,6 +39,7 @@
   "dependencies": {
     "@deepseek-ai/dsh-bash-local": "workspace:*",
     "@deepseek-ai/dsh-brand": "workspace:*",
+    "@deepseek-ai/dsh-error": "workspace:*",
     "@deepseek-ai/dsh-fs-local": "workspace:*",
     "@deepseek-ai/dsh-llm": "workspace:*",
     "@deepseek-ai/dsh-session-data-persisted": "workspace:*",

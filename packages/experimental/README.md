@@ -106,6 +106,7 @@ Promotion requires a named product role, documented public behavior and limitati
 | [`worktree`](worktree/README.md) | Creates a named Git worktree and changes the calling Session directory | `ctx.worktrees` |
 | [`sandbox-policy-git`](sandbox-policy-git/README.md) | Grants a Session in a linked worktree write access to its repository's Git directory | — |
 | [`tool-executor`](tool-executor/README.md) | Serves DSH tools to any authenticated caller over HTTP, with durable commands and versioned file changes | — |
+| [`tool-machines`](tool-machines/README.md) | Model tools that act on the user's machines through their tool executors, and wait for machines that are offline | registers on `ctx.tools` |
 | [`exec-host-local`](exec-host-local/README.md) | Contributes a managed local execution process | registers on `ctx.execHosts` |
 | [`exec-host-ssh-config`](exec-host-ssh-config/README.md) | Contributes concrete OpenSSH aliases through the SSH provider | registers on `ctx.execHosts` |
 | [`exec-host`](exec-host/README.md) | Runs tool-owned functions in a daemon on another machine, with calls back to host handlers | `ctx.execHosts` |

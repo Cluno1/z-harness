@@ -5,6 +5,7 @@ import { createServer as createHttp } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { createServer as createHttps } from 'node:https'
 import type { AddressInfo } from 'node:net'
+import { arch, homedir, hostname } from 'node:os'
 import { ExecutorError } from './errors.ts'
 import type { ToolExecutor } from './executor.ts'
 
@@ -49,7 +50,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * Listen for `GET /v1/tools` and `POST /v1/call`.
+ * Listen for `GET /v1/info`, `GET /v1/tools` and `POST /v1/call`.
  * @param executor - handles accepted calls.
  * @param options - listener settings.
  * @param report - receives unexpected failures.
@@ -69,8 +70,12 @@ export async function listen(
       send(response, 200, { tools: executor.list() })
       return
     }
+    if (request.method === 'GET' && request.url === '/v1/info') {
+      send(response, 200, { platform: process.platform, arch: arch(), hostname: hostname(), home: homedir() })
+      return
+    }
     if (request.method !== 'POST' || request.url !== '/v1/call') {
-      send(response, 404, { error: { code: 'NOT_FOUND', message: 'use GET /v1/tools or POST /v1/call' } })
+      send(response, 404, { error: { code: 'NOT_FOUND', message: 'use GET /v1/info, GET /v1/tools or POST /v1/call' } })
       return
     }
     const body = await readBody(request, options.maxRequestBytes)
