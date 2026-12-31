@@ -147,7 +147,7 @@ describe('tool executor', { timeout: 30_000 }, () => {
     expect(viaFetch.body.text).toContain('hello')
     expect((await call('read', input, 'wrong')).status).toBe(401)
     expect((await fetch(`${url}/v1/tools`)).status).toBe(401)
-    expect((await stat(join(home, 'token'))).mode & 0o777).toBe(0o600)
+    if (!windows) expect((await stat(join(home, 'token'))).mode & 0o777).toBe(0o600)
 
     const info = await fetch(`${url}/v1/info`, { headers: { authorization: `Bearer ${token}` } })
     expect(await info.json()).toMatchObject({ platform: process.platform, home: homedir() })
