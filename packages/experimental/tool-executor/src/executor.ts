@@ -8,6 +8,7 @@ import { VersionedFiles } from './files.ts'
 import { readImage } from './images.ts'
 import type { ImageRequest } from './images.ts'
 import { JobStore } from './jobs.ts'
+import { KEYS } from './terminal.ts'
 import { callNative, custom, native, resultText, withReadVersion, withVersion } from './tools.ts'
 import type { CallResult, ExecutorTool, Input, ToolDescription } from './tools.ts'
 
@@ -46,27 +47,65 @@ const image = custom<ImageRequest>({
 })
 
 /** `bash`: DSH starts the command, the job store keeps it across lost connections and restarts. */
-const bash = (jobs: JobStore): ExecutorTool => custom<{ command: string; workdir: string; id?: string; description?: string }>({
+const bash = (jobs: JobStore): ExecutorTool => custom<{
+  command: string
+  workdir: string
+  id?: string
+  description?: string
+  tty?: boolean
+}>({
   description: 'Start a bash command in the background and return its job id at once. Repeating a call with the same id returns the same job without running it again.',
   fields: {
     command: ['string', 'Command for `bash -c`.'],
     workdir: ['string', 'Absolute directory to run in.'],
     id: ['string', 'Caller-chosen job id; choose one to make a retry safe.'],
     description: ['string', 'What the command does.'],
+    tty: ['boolean', 'Run in a terminal so that job_input can type into it; default false.'],
   },
   required: ['command', 'workdir'],
-  async run({ id, command, workdir, description }) {
+  async run({ id, command, workdir, description, tty }) {
     if (!isAbsolute(workdir)) throw new ExecutorError('INVALID_INPUT', 'workdir must be an absolute path')
-    return jobs.start(id, { command, workdir, description: description === undefined || description === '' ? 'Run a command' : description })
+    return jobs.start(id, {
+      command, workdir, description: description === undefined || description === '' ? 'Run a command' : description,
+      ...tty === true ? { tty } : {},
+    })
   },
 })
 
-const jobOutput = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{ id: string; offset?: number; limit?: number }>({
+const jobOutput = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
+  id: string
+  offset?: number
+  limit?: number
+  screen?: boolean
+}>({
   description: 'Read a job\'s state and its output from a byte offset. The same offset can be read again.',
-  fields: { id: ['string', 'Job id.'], offset: ['integer', 'Byte offset; default 0.'], limit: ['integer', 'Maximum bytes.'] },
+  fields: {
+    id: ['string', 'Job id.'], offset: ['integer', 'Byte offset; default 0.'], limit: ['integer', 'Maximum bytes.'],
+    screen: ['boolean', 'Return what the terminal shows now instead of the raw output; only for a job started with tty.'],
+  },
   required: ['id'],
   // Four bytes hold any UTF-8 character, so every read of remaining output advances.
-  run: ({ id, offset = 0, limit = maxOutputBytes }) => jobs.output(id, offset, Math.max(4, Math.min(limit, maxOutputBytes))),
+  async run({ id, screen, offset, limit = maxOutputBytes }) {
+    if (screen !== true) return jobs.output(id, offset ?? 0, Math.max(4, Math.min(limit, maxOutputBytes)))
+    if (offset !== undefined) throw new ExecutorError('INVALID_INPUT', 'offset cannot be combined with screen')
+    return jobs.screen(id)
+  },
+})
+
+const jobInput = (jobs: JobStore): ExecutorTool => custom<{ id: string; input_id: string; text?: string; keys?: string[] }>({
+  description: 'Type into a running job started with tty: first text, then keys. Repeating a call with the same input_id does not type again.',
+  fields: {
+    id: ['string', 'Job id.'],
+    input_id: ['string', 'Caller-chosen id of this input, unique within the job; choose a new one for every new input.'],
+    text: ['string', 'Text to type exactly as given; it does not press Enter.'],
+    keys: ['choices', 'Keys to press after the text, in order.', Object.keys(KEYS)],
+  },
+  required: ['id', 'input_id'],
+  async run({ id, input_id: inputId, text = '', keys = [] }) {
+    if (!/^[\w.-]{1,128}$/.test(inputId)) throw new ExecutorError('INVALID_INPUT', 'input_id must be 1-128 letters, digits, "-", "_" or "."')
+    if (text === '' && keys.length === 0) throw new ExecutorError('INVALID_INPUT', 'text or keys is required')
+    return jobs.input(id, { inputId, text, keys })
+  },
 })
 
 const jobList = (jobs: JobStore): ExecutorTool => custom<{ limit?: number }>({
@@ -110,6 +149,7 @@ export class ToolExecutor {
       edit: withVersion(files, native(ctx, 'edit')),
       bash: bash(jobs),
       job_output: jobOutput(jobs, limits.maxOutputBytes),
+      job_input: jobInput(jobs),
       job_list: jobList(jobs),
       job_kill: jobKill(jobs),
     })

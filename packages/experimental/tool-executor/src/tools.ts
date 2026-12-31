@@ -121,9 +121,10 @@ export function withVersion(files: VersionedFiles, tool: ExecutorTool): Executor
   }
 }
 
-/** One input field: a plain value, or an object with fields of its own. */
+/** One input field: a plain value, a list of allowed words, or an object with fields of its own. */
 export type Field =
-  | readonly ['string' | 'integer', string]
+  | readonly ['string' | 'integer' | 'boolean', string]
+  | readonly ['choices', string, readonly string[]]
   | readonly ['object', string, Fields, readonly string[]]
 
 /** Input fields by name; they produce the JSON Schema and check the input. */
@@ -138,6 +139,12 @@ export interface CustomTool<I> {
   run(input: I): Promise<object>
 }
 
+const PLAIN: Readonly<Record<'string' | 'integer' | 'boolean', { readonly expected: string; readonly valid: (value: unknown) => boolean }>> = {
+  string: { expected: 'string', valid: value => typeof value === 'string' },
+  integer: { expected: 'non-negative integer', valid: value => Number.isSafeInteger(value) && (value as number) >= 0 },
+  boolean: { expected: 'boolean', valid: value => typeof value === 'boolean' },
+}
+
 /** Reject unknown and mistyped fields, so a misspelled option never runs with other behavior. */
 function checkFields(fields: Fields, required: readonly string[], input: Input, prefix = ''): void {
   for (const [key, value] of Object.entries(input)) {
@@ -149,21 +156,32 @@ function checkFields(fields: Fields, required: readonly string[], input: Input, 
       checkFields(field[2], field[3], value as Input, `${label}.`)
       continue
     }
-    const valid = field[0] === 'string' ? typeof value === 'string' : Number.isSafeInteger(value) && (value as number) >= 0
-    if (!valid) throw new ExecutorError('INVALID_INPUT', `${label} must be a ${field[0] === 'string' ? 'string' : 'non-negative integer'}`)
+    if (field[0] === 'choices') {
+      const allowed: readonly unknown[] = field[2]
+      if (!Array.isArray(value) || !value.every(entry => allowed.includes(entry))) {
+        throw new ExecutorError('INVALID_INPUT', `${label} must be a list of: ${field[2].join(', ')}`)
+      }
+      continue
+    }
+    const { valid, expected } = PLAIN[field[0]]
+    if (!valid(value)) throw new ExecutorError('INVALID_INPUT', `${label} must be a ${expected}`)
   }
   for (const key of required) {
     if (input[key] === undefined || input[key] === '') throw new ExecutorError('INVALID_INPUT', `${prefix}${key} is required`)
   }
 }
 
+function fieldSchema(field: Field): object {
+  if (field[0] === 'object') return { ...objectSchema(field[2], field[3]), description: field[1] }
+  if (field[0] === 'choices') return { type: 'array', items: { type: 'string', enum: field[2] }, description: field[1] }
+  return { type: field[0], description: field[1] }
+}
+
 function objectSchema(fields: Fields, required: readonly string[]): object {
   return {
     type: 'object',
     additionalProperties: false,
-    properties: Object.fromEntries(Object.entries(fields).map(([key, field]) => [
-      key, field[0] === 'object' ? { ...objectSchema(field[2], field[3]), description: field[1] } : { type: field[0], description: field[1] },
-    ])),
+    properties: Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, fieldSchema(field)])),
     required,
   }
 }

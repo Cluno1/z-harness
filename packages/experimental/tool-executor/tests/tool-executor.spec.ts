@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -21,6 +21,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import type { ReplyImage } from '../src/images.ts'
 import * as Executor from '../src/index.ts'
+import type { TerminalScreen } from '../src/terminal.ts'
 
 interface Body {
   isError?: boolean
@@ -29,8 +30,11 @@ interface Body {
   started?: boolean
   complete?: boolean
   nextOffset: number
-  job: { status: string; exitCode?: number }
+  jobs: { id: string }[]
+  job: { status: string; exitCode?: number; error?: string }
   image: ReplyImage
+  screen?: TerminalScreen
+  repeated?: boolean
   error: { code: string; message: string }
 }
 interface Reply { status: number; body: Body }
@@ -41,6 +45,7 @@ let work: string
 let ctx: Context | undefined
 let url: string
 let token: string
+let serving = false
 
 async function boot(overrides: Partial<Executor.Config> = {}, tools = true, lateRegistry = false): Promise<void> {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -65,12 +70,14 @@ async function boot(overrides: Partial<Executor.Config> = {}, tools = true, late
     await started
     url = /https?:\/\/\S+/.exec(String(log.mock.calls.at(-1)?.[0]))![0]
     token = (await readFile(join(home, 'token'), 'utf8')).trim()
+    serving = true
   } finally {
     log.mockRestore()
   }
 }
 
 async function stop(): Promise<void> {
+  serving = false
   await ctx?.fiber.dispose()
   ctx = undefined
 }
@@ -83,6 +90,17 @@ async function call(tool: string, input: unknown, bearer = token): Promise<Reply
 }
 
 const bash = (command: string, id?: string): Promise<Reply> => call('bash', { command, workdir: work, ...id === undefined ? {} : { id } })
+
+const terminal = (command: string, id: string): Promise<Reply> => call('bash', { command, workdir: work, id, tty: true })
+const type = (id: string, input_id: string, input: object): Promise<Reply> => call('job_input', { id, input_id, ...input })
+
+async function shows(id: string, text: string | RegExp): Promise<TerminalScreen> {
+  return vi.waitFor(async () => {
+    const { screen } = (await call('job_output', { id, screen: true })).body
+    expect(screen?.text).toMatch(text)
+    return screen!
+  }, { timeout: 10_000, interval: 50 })
+}
 
 async function finished(id: string): Promise<Body> {
   return vi.waitFor(async () => {
@@ -99,6 +117,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  // Commands outlive the executor, so one left by a failed test would run on and be counted by the next.
+  if (serving) {
+    for (const { id } of (await call('job_list', {})).body.jobs) await call('job_kill', { id })
+  }
   await stop()
   process.exitCode = undefined
   await rm(home, { recursive: true, force: true })
@@ -126,7 +148,7 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
 
     const listed = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
     expect(listed.tools.map(tool => tool.name)).toEqual(
-      ['read', 'read_image', 'glob', 'grep', 'write', 'edit', 'bash', 'job_output', 'job_list', 'job_kill'])
+      ['read', 'read_image', 'glob', 'grep', 'write', 'edit', 'bash', 'job_output', 'job_input', 'job_list', 'job_kill'])
     expect(Object.keys(listed.tools.find(tool => tool.name === 'write')!.parameters.properties)).toEqual(['file_path', 'content', 'version'])
 
     expect((await call('glob', { pattern: '*.txt', path: work })).body.text).toContain('a.txt')
@@ -273,6 +295,73 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     await vi.waitFor(async () => { expect((await call('job_output', { id: 'stuck' })).body.text).toBe('ready\n') }, { timeout: 5_000 })
     expect((await call('job_kill', { id: 'stuck' })).body.job).toMatchObject({ status: 'exited', signal: 'SIGKILL', killRequested: true })
     expect(spawnSync('pgrep', ['-f', 'sleep 61.7']).status).toBe(1)
+  })
+
+  it('types an input once, across an executor restart and after the command ended', async () => {
+    await boot()
+    await terminal('test -t 0 && echo tty; read -p "Name: " n; read -s -p "Password: " p; echo; echo "hi $n ${#p}"; read x; exit 7', 'ask')
+    await shows('ask', /tty\nName:$/)
+    const first = { text: 'bob', keys: ['enter'] }
+    const replies = await Promise.all([type('ask', '1', first), type('ask', '1', first)])
+    expect(replies.map(reply => reply.body.repeated).sort()).toEqual([false, true])
+    expect((await type('ask', '1', { text: 'eve' })).body.error.code).toBe('INPUT_ID_CONFLICT')
+    await shows('ask', /Password:$/)
+    await stop()
+    await boot()
+    expect((await type('ask', '1', first)).body.repeated).toBe(true)
+    expect((await type('ask', '2', { text: 's3cret-word', keys: ['enter'] })).body.repeated).toBe(false)
+    await shows('ask', /hi bob 11$/)
+    await type('ask', '3', { keys: ['enter'] })
+    expect((await finished('ask')).job).toMatchObject({ status: 'exited', exitCode: 7, tty: true })
+    expect((await call('job_output', { id: 'ask', screen: true })).body.screen!.text).toContain('hi bob 11')
+    expect((await type('ask', '3', { keys: ['enter'] })).body).toMatchObject({ repeated: true })
+    expect((await type('ask', '4', { keys: ['enter'] }))).toMatchObject({ status: 409, body: { error: { code: 'JOB_NOT_RUNNING' } } })
+    const job = join(home, 'state', 'jobs', 'ask')
+    for (const name of await readdir(job)) {
+      expect(await readFile(join(job, name), 'utf8'), name).not.toContain('s3cret-word')
+      expect((await stat(join(job, name))).mode & 0o077, name).toBe(0)
+    }
+  })
+
+  it('shows the redrawn screen and presses keys the way the program expects', async () => {
+    await boot()
+    await writeFile(join(work, 'menu.cjs'), `
+      process.stdin.setRawMode(true)
+      const got = []
+      const draw = () => process.stdout.write('\\x1b[2J\\x1b[H' + JSON.stringify(got))
+      process.stdout.write('old text \\x1b[?1h')
+      process.stdin.on('data', data => { got.push(String(data)); draw() })
+      draw()`)
+    await terminal(`"${process.execPath}" menu.cjs`, 'menu')
+    await shows('menu', /^\[\]$/)
+    await type('menu', 'a', { text: '你好', keys: ['down', 'enter', 'ctrl-c'] })
+    const screen = await shows('menu', 'u0003')
+    expect(JSON.parse(screen.text)).toEqual(['你好', '\u001BOB', '\r', '\u0003'])
+    expect(screen).toMatchObject({ columns: 120, rows: 40, cursor: { y: 0 } })
+    expect((await call('job_output', { id: 'menu' })).body.text).toContain('old text')
+    await call('job_kill', { id: 'menu' })
+  })
+
+  it('kills everything started inside a terminal', async () => {
+    await boot({ killGraceMs: 300 })
+    await terminal('bash --norc -i', 'shell')
+    await shows('shell', /\$$/)
+    await type('shell', '1', { text: 'sleep 63.9 & sleep 64.1', keys: ['enter'] })
+    await vi.waitFor(() => { expect(spawnSync('pgrep', ['-f', '^sleep 6(3.9|4.1)']).stdout.toString().trim().split('\n')).toHaveLength(2) }, { timeout: 5_000 })
+    expect((await call('job_kill', { id: 'shell' })).body.job).toMatchObject({ status: 'exited', killRequested: true })
+    expect(spawnSync('pgrep', ['-f', '^sleep 6(3.9|4.1)']).status).toBe(1)
+  })
+
+  it('refuses input that cannot be typed', async () => {
+    await boot()
+    await bash('sleep 1', 'plain')
+    for (const [id, input] of [
+      ['plain', { keys: ['enter'] }], ['plain', {}], ['plain', { keys: ['f99'] }], ['plain', { keys: 'enter' }], ['plain', { text: 1 }],
+    ] as const) expect(await type(id, '1', input), JSON.stringify(input)).toMatchObject({ status: 400, body: { error: { code: 'INVALID_INPUT' } } })
+    expect((await call('job_input', { id: 'plain', text: 'x' })).status).toBe(400)
+    expect((await call('job_output', { id: 'plain', screen: true })).status).toBe(400)
+    expect((await type('none', '1', { text: 'x' })).status).toBe(404)
+    expect((await terminal('sleep 1', 'plain')).body.error.code).toBe('JOB_ID_CONFLICT')
   })
 
   it('reports an unknown outcome when the command vanished', async () => {

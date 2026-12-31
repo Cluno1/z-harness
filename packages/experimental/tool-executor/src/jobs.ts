@@ -7,7 +7,9 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { ExecutorError } from './errors.ts'
-import { RUNNER_SOURCE } from './runner.ts'
+import { runnerSource } from './runner.ts'
+import { askTerminal } from './terminal.ts'
+import type { TerminalAddress, TerminalInput, TerminalReply, TerminalScreen } from './terminal.ts'
 
 const run = promisify(execFile)
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
@@ -19,6 +21,8 @@ export interface JobRequest {
   readonly command: string
   readonly workdir: string
   readonly description: string
+  /** Present when the command runs in a terminal and accepts input. */
+  readonly tty?: true
 }
 
 /**
@@ -52,7 +56,12 @@ export interface JobOutput {
 }
 
 interface StoredRequest extends JobRequest { readonly startedAt: string }
-interface StoredProcess { readonly runnerPid: number; readonly commandPid: number; readonly identity: string }
+interface StoredProcess {
+  readonly runnerPid: number
+  readonly commandPid: number
+  readonly identity: string
+  readonly terminal?: TerminalAddress
+}
 interface StoredExit { readonly exitCode: number | null; readonly signal: string | null; readonly error?: string; readonly endedAt: string }
 
 /** Start a command through the shell tool; resolves once its runner process exists. */
@@ -80,6 +89,17 @@ async function saveJson(path: string, value: unknown): Promise<void> {
 }
 
 const quote = (value: string): string => `'${value.replaceAll("'", String.raw`'\''`)}'`
+
+async function processesOn(device: string): Promise<number[]> {
+  try {
+    const { stdout } = await run('ps', ['-o', 'pid=', '-t', device.replace('/dev/', '')])
+    return stdout.split('\n').map(Number).filter(pid => pid > 0)
+  } catch (error) {
+    // ps exits 1 when no process uses the terminal.
+    if ((error as { code?: unknown }).code === 1) return []
+    throw error
+  }
+}
 
 /** Drop a trailing partial UTF-8 character so the next range starts on a boundary. */
 function wholeCharacters(bytes: Buffer): Buffer {
@@ -117,7 +137,7 @@ export class JobStore {
     await mkdir(join(root, 'jobs'), { recursive: true, mode: 0o700 })
     const runner = join(root, 'runner.cjs')
     const temporary = `${runner}.${randomUUID()}.tmp`
-    await writeFile(temporary, RUNNER_SOURCE, { mode: 0o600 })
+    await writeFile(temporary, runnerSource(), { mode: 0o600 })
     await rename(temporary, runner)
     return new JobStore(join(root, 'jobs'), runner, launch, killGraceMs)
   }
@@ -247,6 +267,66 @@ export class JobStore {
   }
 
   /**
+   * Type into a command that runs in a terminal; an input id is typed once.
+   * @param id - job id.
+   * @param input - what to type.
+   * @returns the job and whether this input had been typed before.
+   */
+  async input(id: string, input: TerminalInput): Promise<{ job: JobView; repeated: boolean }> {
+    const { job, address } = await this.terminal(id)
+    let reply: TerminalReply | undefined
+    let failure: unknown
+    if (address !== undefined) {
+      try {
+        reply = await askTerminal(address, { type: 'input', input })
+      } catch (error) {
+        failure = error
+      }
+    }
+    if (reply?.conflict === true) throw new ExecutorError('INPUT_ID_CONFLICT', `input ${input.inputId} of job ${id} was already used for different input`)
+    if (reply !== undefined) return { job: await this.view(id), repeated: reply.repeated === true }
+    // The command may have ended because of this very input, before the answer arrived.
+    const typed = (await readFile(join(this.directory(id), 'inputs.log'), 'utf8').catch(() => '')).split('\n')
+    if (typed.includes(input.inputId)) return { job: await this.view(id), repeated: address === undefined }
+    const current = await this.view(id)
+    if (current.status !== 'running') throw new ExecutorError('JOB_NOT_RUNNING', `job ${id} no longer accepts input: ${current.status}`)
+    const reason = failure instanceof Error ? failure.message : `job is ${job.status}`
+    throw new ExecutorError('INPUT_UNCONFIRMED', `could not reach the terminal of job ${id}; retry with the same input_id: ${reason}`)
+  }
+
+  /**
+   * Show the screen of a command that runs in a terminal; after it ended, the last screen.
+   * @param id - job id.
+   * @returns the job and its screen, absent when the command vanished without leaving one.
+   */
+  async screen(id: string): Promise<{ job: JobView; screen?: TerminalScreen }> {
+    const { address } = await this.terminal(id)
+    let screen: TerminalScreen | undefined
+    if (address !== undefined) {
+      try {
+        screen = (await askTerminal(address, { type: 'screen' })).screen
+      } catch (error) {
+        if ((await this.view(id)).status === 'running') throw error
+      }
+    }
+    screen ??= await readJson<TerminalScreen>(join(this.directory(id), 'screen.json'))
+    return { job: await this.view(id), ...screen === undefined ? {} : { screen } }
+  }
+
+  /** The address is absent once the command no longer runs. */
+  private async terminal(id: string): Promise<{ job: JobView; address?: TerminalAddress }> {
+    let job = await this.view(id)
+    if (job.tty !== true) throw new ExecutorError('INVALID_INPUT', `job ${id} has no terminal; start it with tty: true`)
+    while (job.status === 'starting') {
+      await delay(50)
+      job = await this.view(id)
+    }
+    if (job.status !== 'running') return { job }
+    const target = await readJson<StoredProcess>(join(this.directory(id), 'process.json'))
+    return { job, ...target?.terminal === undefined ? {} : { address: target.terminal } }
+  }
+
+  /**
    * Stop a command and everything in its process group.
    * @param id - job id.
    * @returns its state after the request.
@@ -256,20 +336,20 @@ export class JobStore {
     if ((await this.view(id)).status !== 'running') return this.view(id)
     const target = await readJson<StoredProcess>(join(dir, 'process.json')) as StoredProcess
     await saveJson(join(dir, 'kill.json'), { requestedAt: new Date().toISOString() })
-    this.signal(target, 'SIGTERM')
+    await this.signal(target, 'SIGTERM')
     const deadline = Date.now() + this.killGraceMs
     while (Date.now() < deadline) {
       if ((await this.view(id)).status !== 'running') return this.view(id)
       await delay(50)
     }
-    if (await this.alive(target)) this.signal(target, 'SIGKILL')
+    if (await this.alive(target)) await this.signal(target, 'SIGKILL')
     for (let attempt = 0; attempt < 40 && (await this.view(id)).status === 'running'; attempt += 1) await delay(50)
     return this.view(id)
   }
 
   private async existing(id: string, request: JobRequest): Promise<{ job: JobView; started: boolean }> {
     const job = await this.view(id)
-    if (job.command !== request.command || job.workdir !== request.workdir) {
+    if (job.command !== request.command || job.workdir !== request.workdir || job.tty !== request.tty) {
       throw new ExecutorError('JOB_ID_CONFLICT', `job ${id} already ran a different command`)
     }
     return { job, started: false }
@@ -292,11 +372,18 @@ export class JobStore {
     }
   }
 
-  private signal(target: StoredProcess, signal: NodeJS.Signals): void {
-    try {
-      process.kill(-target.commandPid, signal)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+  private async signal(target: StoredProcess, signal: NodeJS.Signals): Promise<void> {
+    // An interactive shell gives each of its commands a process group; the terminal is what they share.
+    const others = target.terminal === undefined ? [] : await processesOn(target.terminal.device)
+    for (const pid of [-target.commandPid, ...others]) {
+      try {
+        process.kill(pid, signal)
+      } catch (error) {
+        // EPERM: macOS reports it for a group that just ended, and any system for a process of another user, such as sudo.
+        // Neither may stop the rest from being signalled; the job's state afterwards tells whether the command ended.
+        const { code } = error as NodeJS.ErrnoException
+        if (code !== 'ESRCH' && code !== 'EPERM') throw error
+      }
     }
   }
 }

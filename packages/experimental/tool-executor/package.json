@@ -55,6 +55,8 @@
     "@deepseek-ai/dsh-tools": "workspace:*",
     "@deepseek-ai/dsh-working-directory": "workspace:*",
     "@deepseek-ai/schemastery": "workspace:~",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "1.2.0-beta.15",
     "sharp": "0.35.5"
   },
   "peerDependencies": {
