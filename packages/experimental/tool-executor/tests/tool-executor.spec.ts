@@ -502,12 +502,16 @@ describe.runIf(windows)('tool executor on Windows', { timeout: 60_000 }, () => {
   })
 
   it('closes the token and the job records to other users', async () => {
+    // S-1-1-0 is everyone.
+    await writeFile(join(home, 'token'), 'x'.repeat(40))
+    await promisify(execFile)('icacls', [join(home, 'token'), '/grant', '*S-1-1-0:R'])
     await boot()
     for (const path of [join(home, 'token'), join(home, 'state'), join(home, 'state', 'jobs')]) {
       const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command',
         `(Get-Acl -LiteralPath '${path}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`])
-      const ids = new Set(stdout.trim().split(/\s+/))
-      expect(ids.size).toBe(2)
+      // Administrators, S-1-5-32-544, can take any file anyway; Windows may list them on a directory that was just created.
+      const ids = new Set(stdout.trim().split(/\s+/).filter(id => id !== 'S-1-5-32-544'))
+      expect(ids.size, `${path}: ${[...ids].join(' ')}`).toBe(2)
       expect(ids).toContain('S-1-5-18')
     }
   })

@@ -7,7 +7,7 @@ kind: "package-reference"
 
 ## Summary
 
-Run this package on a machine to let any authenticated caller use its DSH tools over HTTP: a hub, another AI, a program or a command line. It holds no Agent, model or task state, and the same input is handled the same way for every caller. Commands survive a lost connection and an executor restart, and file changes are refused when the file changed after the caller read it. macOS and Linux only.
+Run this package on a machine to let any authenticated caller use its DSH tools over HTTP: a hub, another AI, a program or a command line. It holds no Agent, model or task state, and the same input is handled the same way for every caller. Commands survive a lost connection and an executor restart, and file changes are refused when the file changed after the caller read it. It runs on macOS, Linux and Windows.
 
 ## Use this package
 
@@ -31,6 +31,7 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
 | `write`, `edit` | DSH tools; changing an existing file requires the `version` that was read, and creating a file requires that none exists |
 | `read_image` | Returns an image file as base64 in `image.data`, byte for byte unless `crop` or `compress` is given |
 | `bash` | Starts a background job and returns its id; repeating an `id` returns the same job without running it again. `tty: true` runs it in a terminal that accepts input |
+| `pwsh` | Replaces `bash` on Windows, with the same fields; calling the wrong one runs nothing |
 | `job_output` | Returns job state and output from a byte `offset`; the same offset can be read again. `screen: true` returns what a terminal shows now |
 | `job_input` | Types `text`, then presses `keys`, in a job started with `tty: true`; repeating an `input_id` does not type again |
 | `job_list`, `job_kill` | List jobs; stop a job and its child processes |
@@ -41,7 +42,7 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
 { "tool": "read_image", "input": { "file_path": "/src/shot.png", "crop": { "x": 0, "y": 0, "width": 800, "height": 600 }, "compress": { "max_side": 400 } } }
 ```
 
-`bash`, `job_input` and `job_output` take `wait_ms`: the reply then comes when the command ended or when a terminal stopped changing, and includes the output or the screen. When the limit comes first, the reply shows the current state (`complete: false`, or `settled: false` for a terminal) and the command goes on. Without `wait_ms` they answer at once. A client with its own time limit needs a shorter `wait_ms`.
+`bash`, `pwsh`, `job_input` and `job_output` take `wait_ms`: the reply then comes when the command ended or when a terminal stopped changing, and includes the output or the screen. When the limit comes first, the reply shows the current state (`complete: false`, or `settled: false` for a terminal) and the command goes on. Without `wait_ms` they answer at once. A client with its own time limit needs a shorter `wait_ms`.
 
 A program that asks questions needs `tty: true`. Its raw output contains the control codes it uses to redraw, so read `screen` for menus and progress bars. The terminal is 120 columns by 40 rows. Keys are `enter`, `tab`, `shift-tab`, `escape`, `space`, `backspace`, `delete`, the arrows `up`, `down`, `left` and `right`, `home`, `end`, `pageup`, `pagedown`, and `ctrl-a` to `ctrl-z`.
 
@@ -59,9 +60,17 @@ A refused call returns a 4xx status with `error.code`, such as `VERSION_CONFLICT
 
 `DSH_EXECUTOR_HOST` and `DSH_EXECUTOR_PORT` select the listener. A non-loopback address requires `tlsCertFile` and `tlsKeyFile`, or `allowPlaintext: true` on a network that already encrypts. **The token grants everything the executor's user can do on the machine.**
 
+On Windows, commands run in PowerShell 7, or in Windows PowerShell 5.1 when 7 is not installed; the `guide` names the version. Paths need a drive, such as `C:\\src`. A failed program makes the exit code 1, so end the command with `exit $LASTEXITCODE` to get its own.
+
+```json
+{ "tool": "pwsh", "input": { "command": "npm test; exit $LASTEXITCODE", "workdir": "C:\\src\\app", "wait_ms": 60000 } }
+```
+
 ## Understand the implementation
 
 `bash` launches a small detached runner through the DSH `bash` tool. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. For a job with a terminal, the runner also holds the terminal and listens on a loopback port with a random token kept in `process.json`; that is how a restarted executor can still type into it. The runner writes the last screen to `screen.json` when the command ends. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
+
+On Windows the executor starts the runner itself, because DSH's command tool ends everything it started when the executor exits. The runner holds a named pipe, which shows that it is alive. The executor closes its state directory and token file to other users on every start.
 
 `/v1/call` and `/mcp` use one tool table. MCP requests carry no session, so clients keep working across an executor restart.
 
@@ -82,5 +91,6 @@ Nothing here enters a request prefix, so provider cache reuse is unaffected.
 - A terminal counts as settled after 0.5 seconds without output, or 2 seconds when it printed nothing at all since the last input. A program that pauses longer is reported too early; look again with `job_output`.
 - A terminal has a fixed size, and mouse input is not supported. macOS drops a typed line longer than 1024 bytes when the program reads whole lines.
 - `apply_patch` is not offered, because the version check covers one file per call.
+- On Windows, `job_kill` ends a command at once, without time to clean up, and misses a child process whose parent already ended.
 - Job records and output are kept until deleted by hand, and output size is not limited.
 - A service manager that kills the whole process group or cgroup when it stops the executor also kills running commands.

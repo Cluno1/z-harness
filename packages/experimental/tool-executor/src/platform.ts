@@ -1,13 +1,12 @@
 /** Everything that differs between Windows and the other systems, except what the runner itself does. */
 
 import { execFile, spawn } from 'node:child_process'
-import { rename, stat } from 'node:fs/promises'
+import { rename } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { basename, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { ENCODING_PREAMBLE, resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local'
-import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ExecutorError } from './errors.ts'
 
 const run = promisify(execFile)
@@ -66,20 +65,27 @@ export function fullPath(value: unknown, field: string): string {
   throw new ExecutorError('INVALID_INPUT', `${field} must be an absolute path${WINDOWS ? ' with a drive, such as C:\\src' : ''}`)
 }
 
-/** A full path, because PATH may offer a different program of the same name, such as Git's `whoami`. */
+/** A full path, because PATH may offer a different program of the same name. */
 const systemProgram = (name: string): string => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name)
+
+// Replaces the whole list: removing only inherited entries would keep one that was added to the file itself.
+const RESTRICT = `$ErrorActionPreference = 'Stop'
+$item = Get-Item -Force -LiteralPath $env:DSH_RESTRICT_PATH
+$flags = if ($item.PSIsContainer) { 'OICI' } else { '' }
+$acl = $item.GetAccessControl('Access')
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl.SetSecurityDescriptorSddlForm("D:P(A;$flags;FA;;;SY)(A;$flags;FA;;;$user)", 'Access')
+$item.SetAccessControl($acl)`
 
 /**
  * Let only this user and the system account use a file or directory on Windows.
  * @param path - existing file or directory; what a directory holds follows it.
  */
 export async function restrict(path: string): Promise<void> {
-  const { stdout } = await run(systemProgram('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true })
-  const user = /S-1-[\d-]+/.exec(stdout)?.[0]
-  if (user === undefined) throw new HarnessError('tool-executor: could not determine the current Windows user', 'EXECUTOR_NO_USER')
-  const rights = (await stat(path)).isDirectory() ? ':(OI)(CI)F' : ':F'
-  // S-1-5-18 is the system account; names differ between Windows languages, ids do not.
-  await run(systemProgram('icacls.exe'), [path, '/inheritance:r', '/grant:r', `*${user}${rights}`, `*S-1-5-18${rights}`], { windowsHide: true })
+  // PowerShell 7 lacks these methods, so this names the version that is part of Windows.
+  await run(systemProgram(join('WindowsPowerShell', 'v1.0', 'powershell.exe')), ['-NoProfile', '-NonInteractive', '-Command', RESTRICT], {
+    windowsHide: true, env: { ...process.env, DSH_RESTRICT_PATH: path },
+  })
 }
 
 /**

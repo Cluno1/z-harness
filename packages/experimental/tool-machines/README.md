@@ -30,13 +30,14 @@ The bundle switches off DSH's own desktop control, so the hub never starts a nat
 | `read`, `write`, `edit`, `glob`, `grep` | Act on the named machine. An existing file can be changed only after the Agent read it, and only if it did not change since |
 | `read_image` | Shows an image of the named machine to the model, optionally cropped or compressed there. Refused before any transfer when the model does not accept images |
 | `bash` | Returns the result of a short command; a longer one continues as a background job and wakes the Agent when it ends |
-| `machine_input` | Types text and keys into a program started by `bash` with `tty: true` and returns its screen once it stops changing; with neither, only looks |
+| `pwsh` | The same for a Windows machine; a command sent to a machine with the other shell is refused and runs nothing |
+| `machine_input` | Types text and keys into a program started by `bash` or `pwsh` with `tty: true` and returns its screen once it stops changing; with neither, only looks |
 | `machine_list` | Shows which machines are online now |
 | `machine_wait` | Wakes the Agent when a machine is online |
 
 ### Programs that ask questions
 
-`bash` with `tty: true` returns the first screen and a job id for `machine_input`. When the reply to an input is lost, the hub sends the same input again under the same id, and the machine types it once.
+`bash` or `pwsh` with `tty: true` returns the first screen and a job id for `machine_input`. When the reply to an input is lost, the hub sends the same input again under the same id, and the machine types it once.
 
 When a program asks for a password, the model asks the user and types the answer. The user cannot type it on the machine, because the program runs in a background terminal without a window. **A password told to the model stays in the conversation and is sent to the model provider.** Neither the hub's work records nor the machine store what is typed.
 
