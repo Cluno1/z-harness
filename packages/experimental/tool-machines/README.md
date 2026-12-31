@@ -30,8 +30,15 @@ The bundle switches off DSH's own desktop control, so the hub never starts a nat
 | `read`, `write`, `edit`, `glob`, `grep` | Act on the named machine. An existing file can be changed only after the Agent read it, and only if it did not change since |
 | `read_image` | Shows an image of the named machine to the model, optionally cropped or compressed there. Refused before any transfer when the model does not accept images |
 | `bash` | Returns the result of a short command; a longer one continues as a background job and wakes the Agent when it ends |
+| `machine_input` | Types text and keys into a program started by `bash` with `tty: true` and returns its screen once it stops changing; with neither, only looks |
 | `machine_list` | Shows which machines are online now |
 | `machine_wait` | Wakes the Agent when a machine is online |
+
+### Programs that ask questions
+
+`bash` with `tty: true` returns the first screen and a job id for `machine_input`. When the reply to an input is lost, the hub sends the same input again under the same id, and the machine types it once.
+
+A password can reach a program in three ways: the user types it on that machine, the user tells the model and the model types it, or the model uses another way that needs none. **A password told to the model stays in the conversation and is sent to the model provider.** Neither the hub's work records nor the machine store what is typed.
 
 ### Checks
 
@@ -49,7 +56,7 @@ Closing a Session or the hub cancels its background jobs. That is not a request 
 
 #### What the model sees
 
-One system prompt section lists the registered machines and asks the model to choose one itself. The tools above replace the local file and shell tools, each with a required `machine` parameter.
+One system prompt section lists the registered machines and asks the model to choose one itself. The section also explains programs that ask questions and how to handle passwords. The tools above replace the local file and shell tools, each with a required `machine` parameter; `machine_input` names a job instead.
 
 #### Token effect
 
@@ -75,6 +82,7 @@ Append-only.
 
 ## Known Limitations and Deferred Work
 
+- The web interface cannot type into a program directly, so a password given in the conversation is part of it.
 - The hub's attachment store shrinks images above about 4 million pixels or 4 MB and refuses files above 50 MB. The model is told when it sees a smaller version and can crop the original.
 - A running command is followed again when its Session opens. Until then the hub does not ask about it, and the machine keeps the result.
 - The file versions an Agent has seen are forgotten when its Session closes; it has to read a file again before changing it.

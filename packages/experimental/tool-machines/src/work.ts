@@ -39,6 +39,8 @@ export interface Timing {
 }
 
 const FIRST_INTERVAL_MS = 1_000
+/** Attempts to deliver one input; the machine types it once however many arrive. */
+const INPUT_ATTEMPTS = 3
 
 interface Output {
   readonly job: {
@@ -52,6 +54,21 @@ interface Output {
   readonly nextOffset: number
   readonly complete: boolean
 }
+
+/** What a terminal shows, as the executor reports it. */
+export interface TerminalView {
+  readonly job: Output['job']
+  readonly screen?: { readonly text: string; readonly cursor: { readonly x: number; readonly y: number } }
+  /** False when the screen was still changing at the end of the wait. */
+  readonly settled?: boolean
+}
+
+/**
+ * Tell whether a reported command is over.
+ * @param report - an executor reply about it.
+ * @returns whether it neither runs nor starts.
+ */
+export const isEnded = ({ job }: Pick<TerminalView, 'job'>): boolean => job.status !== 'starting' && job.status !== 'running'
 
 const clock = (at: number): string => new Date(at).toISOString()
 
@@ -78,6 +95,8 @@ function outcome({ job }: Output): JobOutcome {
 export class RemoteWork {
   /** Records followed by this process. */
   private readonly active = new Map<JobId, WorkRecord>()
+  /** Cuts the pause before the next check of a job short. */
+  private readonly hurry = new Map<JobId, () => void>()
   /** `session machine` pairs already told that the machine is offline. */
   private readonly toldOffline = new Set<string>()
   private readonly closing = new AbortController()
@@ -102,6 +121,7 @@ export class RemoteWork {
       const record = this.active.get(event.job.id)
       if (record === undefined) return
       this.active.delete(event.job.id)
+      this.hurry.delete(event.job.id)
       if (event.cause === 'teardown') return
       if (event.job.status !== 'killed' || event.cause !== 'kill' || record.kind === 'wait') {
         this.records.finish(record.id)
@@ -120,8 +140,51 @@ export class RemoteWork {
    * @param work - what to do and where.
    * @returns the background job id.
    */
-  start(agent: Agent, work: Pick<WorkRecord, 'kind' | 'machine' | 'command' | 'workdir' | 'description'>): JobId {
+  start(agent: Agent, work: Pick<WorkRecord, 'kind' | 'machine' | 'command' | 'workdir' | 'description' | 'tty'>): JobId {
     return this.follow(agent, { ...work, id: randomUUID(), session: agent.id, jobId: '', sent: false, stopping: false })
+  }
+
+  /**
+   * Type into a program of this Session, or only look at it, and wait until its screen stops changing.
+   * @param agent - the calling Agent, which must own the job.
+   * @param jobId - background job started with `tty`.
+   * @param input - what to type; undefined to only look.
+   * @param waitMs - longest wait for the screen.
+   * @param signal - caller cancellation.
+   * @returns the screen, or undefined while the machine has not received the command yet.
+   */
+  async terminal(
+    agent: Agent, jobId: JobId, input: { text?: string; keys?: readonly string[] } | undefined, waitMs: number, signal: AbortSignal,
+  ): Promise<TerminalView | undefined> {
+    const record = this.active.get(jobId)
+    if (record?.session !== agent.id) throw new HarnessError(`${jobId} is not a running job of this Session`, 'MACHINE_NO_TERMINAL')
+    if (record.tty !== true) throw new HarnessError(`${jobId} takes no input; start the program with tty: true`, 'MACHINE_NO_TERMINAL')
+    if (!record.sent) return undefined
+    const machine = this.machines.get(record.machine) as Machine
+    const limit = waitMs + this.timing.checkTimeoutMs
+    const request = input === undefined
+      ? { tool: 'job_output', input: { id: record.id, screen: true, wait_ms: waitMs } }
+      : { tool: 'job_input', input: { id: record.id, input_id: randomUUID(), ...input, wait_ms: waitMs } }
+    let maybeTyped = false
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const view = await machine.call<TerminalView>(request.tool, request.input, limit, signal)
+        if (isEnded(view)) this.hurry.get(jobId)?.()
+        return view
+      } catch (error) {
+        const unreachable = error instanceof MachineUnreachableError
+        const unconfirmed = error instanceof MachineRefusedError && error.code === 'INPUT_UNCONFIRMED'
+        if (!unreachable && !unconfirmed) throw error
+        maybeTyped ||= unreachable ? error.sent : true
+        if (attempt === INPUT_ATTEMPTS) {
+          const advice = input !== undefined && maybeTyped
+            ? 'The input may or may not have been typed; when the machine is back, look at the screen before typing anything again.'
+            : 'Nothing was typed. The program keeps running on the machine.'
+          throw new HarnessError(`${error.message}. ${advice}`, error.code)
+        }
+      }
+      await delay(FIRST_INTERVAL_MS * attempt, undefined, { signal })
+    }
   }
 
   /**
@@ -188,11 +251,12 @@ export class RemoteWork {
         this.told(record, machine, true)
         if (output === undefined) return { status: 'completed', detail: `${machine.name} is online` }
         job.append(output.text)
+        const progressed = output.nextOffset > offset
         offset = output.nextOffset
         const { status, outputBytes } = output.job
         this.records.contact(record.id, { at: clock(Date.now()), ok: true, result: `${status}, ${outputBytes} bytes of output` })
         if (output.complete) return outcome(output)
-        if (output.text.length > 0) {
+        if (progressed) {
           lastOutputAt = Date.now()
           stalled = false
         }
@@ -200,7 +264,7 @@ export class RemoteWork {
         if (offset < outputBytes) continue
         if (!stalled && Date.now() - lastOutputAt >= stalledAfterMs) {
           stalled = true
-          this.tell(record, `Job ${record.jobId} (${record.description} on ${machine.name}) is still running but has printed nothing for ${Math.round(stalledAfterMs / 60_000)} minutes and may be stuck. Tell the user and let them decide whether to keep waiting or stop it.`)
+          this.tell(record, `Job ${record.jobId} (${record.description} on ${machine.name}) is still running but has printed nothing for ${Math.round(stalledAfterMs / 60_000)} minutes and may be stuck${record.tty === true ? ' or waiting for input' : ''}. Tell the user and let them decide whether to keep waiting or stop it.`)
         }
         job.updateProgress(`running on ${machine.name}, checked ${clock(Date.now())}, last output ${clock(lastOutputAt)}`)
         pause = Math.min(runningIntervalMs, Math.max(FIRST_INTERVAL_MS, (Date.now() - activeSince) / 4))
@@ -218,7 +282,9 @@ export class RemoteWork {
         if (misses >= offlineAfterMisses) this.told(record, machine, false, error.message)
         pause = misses >= offlineAfterMisses ? offlineIntervalMs : Math.min(runningIntervalMs, FIRST_INTERVAL_MS * 2 ** (misses - 1))
       }
-      await delay(pause, undefined, { signal: cancelled }).catch(() => {})
+      const hurried = new AbortController()
+      this.hurry.set(record.jobId as JobId, () => { hurried.abort() })
+      await delay(pause, undefined, { signal: AbortSignal.any([cancelled, hurried.signal]) }).catch(() => {})
     }
     return stopped
   }
@@ -231,11 +297,17 @@ export class RemoteWork {
       return undefined
     }
     if (!record.sent) {
-      const { id, command, workdir, description } = record
+      const { id, command, workdir, description, tty } = record
       // Not cancellable: a stop must know whether the machine has the command.
-      await machine.call('bash', { id, command, workdir, description }, checkTimeoutMs)
+      await machine.call('bash', { id, command, workdir, description, ...tty === true ? { tty } : {} }, checkTimeoutMs)
       record.sent = true
       this.records.save(record)
+    }
+    if (record.tty === true) {
+      // The raw output of a terminal is full of redraws; the last screen is what a reader needs.
+      const { job, screen } = await machine.call<TerminalView>('job_output', { id: record.id, screen: true }, checkTimeoutMs, cancelled)
+      const complete = isEnded({ job })
+      return { job, complete, text: complete ? screen?.text ?? '' : '', nextOffset: job.outputBytes }
     }
     return await machine.call<Output>('job_output', { id: record.id, offset }, checkTimeoutMs, cancelled)
   }

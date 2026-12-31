@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -35,10 +36,11 @@ interface Body {
   image: ReplyImage
   screen?: TerminalScreen
   repeated?: boolean
+  settled?: boolean
   error: { code: string; message: string }
 }
 interface Reply { status: number; body: Body }
-interface Listing { tools: { name: string; parameters: { properties: object } }[] }
+interface Listing { guide: string; tools: { name: string; parameters: { properties: object } }[] }
 
 let home: string
 let work: string
@@ -350,6 +352,75 @@ describe.skipIf(process.platform === 'win32')('tool executor', { timeout: 30_000
     await vi.waitFor(() => { expect(spawnSync('pgrep', ['-f', '^sleep 6(3.9|4.1)']).stdout.toString().trim().split('\n')).toHaveLength(2) }, { timeout: 5_000 })
     expect((await call('job_kill', { id: 'shell' })).body.job).toMatchObject({ status: 'exited', killRequested: true })
     expect(spawnSync('pgrep', ['-f', '^sleep 6(3.9|4.1)']).status).toBe(1)
+  })
+
+  it('returns results in the same reply when asked to wait', async () => {
+    await boot()
+    const quick = await call('bash', { command: 'sleep 0.3; echo done; exit 4', workdir: work, wait_ms: 10_000 })
+    expect(quick.body).toMatchObject({ started: true, text: 'done\n', complete: true, job: { status: 'exited', exitCode: 4 } })
+    const slow = await call('bash', { command: 'echo a; sleep 2; echo b', workdir: work, id: 'slow', wait_ms: 500 })
+    expect(slow.body).toMatchObject({ text: 'a\n', complete: false, job: { status: 'running' } })
+    expect((await call('job_output', { id: 'slow', offset: 2, wait_ms: 10_000 })).body).toMatchObject({ text: 'b\n', complete: true })
+
+    const command = 'read -p "Name: " n; sleep 1; echo "hi $n"; read -s -p "Password: " p; sleep 1; echo; echo in; read x'
+    const asked = await call('bash', { command, workdir: work, id: 'ask', tty: true, wait_ms: 10_000 })
+    expect(asked.body).toMatchObject({ settled: true, screen: { text: 'Name:' } })
+    const secret = 'pw'
+    await type('ask', '1', { text: 'bob', keys: ['enter'] })
+    await shows('ask', /Password:$/)
+    // Nothing is echoed here, so the quiet second before the answer must not count as settled.
+    const entered = await type('ask', '2', { text: secret, keys: ['enter'], wait_ms: 10_000 })
+    expect(entered.body).toMatchObject({ repeated: false, settled: true, job: { status: 'running' } })
+    expect(entered.body.screen!.text).toMatch(/in$/)
+    expect((await type('ask', '3', { keys: ['enter'], wait_ms: 10_000 })).body.job).toMatchObject({ status: 'exited', exitCode: 0 })
+    const busy = await call('bash', { command: 'while :; do echo x; sleep 0.05; done', workdir: work, id: 'busy', tty: true, wait_ms: 1_000 })
+    expect(busy.body).toMatchObject({ settled: false })
+    await call('job_kill', { id: 'busy' })
+    expect((await call('job_output', { id: 'slow', wait_ms: 600_001 })).status).toBe(400)
+  })
+
+  it('offers the same tools to MCP clients', async () => {
+    await boot()
+    const connect = async (bearer: string): Promise<Client> => {
+      const client = new Client({ name: 'test', version: '1' })
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`), { requestInit: { headers: { authorization: `Bearer ${bearer}` } } }))
+      return client
+    }
+    await expect(connect('wrong')).rejects.toThrow()
+    const client = await connect(token)
+    try {
+      const listed = await (await fetch(`${url}/v1/tools`, { headers: { authorization: `Bearer ${token}` } })).json() as Listing
+      expect(client.getInstructions()).toBe(listed.guide)
+      expect((await client.listTools()).tools.map(tool => ({ name: tool.name, parameters: tool.inputSchema })))
+        .toEqual(listed.tools.map(tool => ({ name: tool.name, parameters: tool.parameters })))
+      const run = async (
+        name: string, args: Record<string, unknown>,
+      ): Promise<{ isError?: boolean; blocks: string[]; types: string[] }> => {
+        const { isError, content } = await client.callTool({ name, arguments: args })
+        return {
+          ...isError === undefined ? {} : { isError },
+          blocks: content.map(block => block.type === 'text' ? block.text : ''), types: content.map(block => block.type),
+        }
+      }
+      const command = await run('bash', { command: 'echo hi; exit 2', workdir: work, wait_ms: 10_000 })
+      expect(command).toMatchObject({ isError: false })
+      expect(command.blocks[0]).toBe('hi\n')
+      expect(JSON.parse(command.blocks[1]!)).toMatchObject({ complete: true, job: { exitCode: 2 } })
+      const shell = await run('bash', { command: 'read -p "Name: " n', workdir: work, tty: true, wait_ms: 10_000, id: 'm' })
+      expect(shell.blocks[0]).toBe('Name:')
+      const file_path = join(work, 'a.png')
+      await writeFile(file_path, await sharp({ create: { width: 9, height: 5, channels: 3, background: '#fff' } }).png().toBuffer())
+      expect(await run('read_image', { file_path })).toMatchObject({ types: ['text', 'image', 'text'] })
+      const text = join(work, 'a.txt')
+      await writeFile(text, 'one\n')
+      expect((await run('write', { file_path: text, content: 'x' }))).toMatchObject({ isError: true, blocks: [expect.stringContaining('VERSION_REQUIRED')] })
+      const { version } = JSON.parse((await run('read', { file_path: text })).blocks[1]!) as { version: string }
+      expect(await run('write', { file_path: text, content: 'two\n', version })).toMatchObject({ isError: false })
+      expect(await readFile(text, 'utf8')).toBe('two\n')
+      expect(await run('nope', {})).toMatchObject({ isError: true, blocks: ['UNKNOWN_TOOL: unknown tool: nope'] })
+    } finally {
+      await client.close()
+    }
   })
 
   it('refuses input that cannot be typed', async () => {

@@ -55,6 +55,8 @@
     "@deepseek-ai/dsh-tools": "workspace:*",
     "@deepseek-ai/dsh-working-directory": "workspace:*",
     "@deepseek-ai/schemastery": "workspace:~",
+    "@modelcontextprotocol/node": "2.0.0",
+    "@modelcontextprotocol/server": "2.2.0",
     "@xterm/headless": "^6.0.0",
     "node-pty": "1.2.0-beta.15",
     "sharp": "0.35.5"
@@ -63,6 +65,7 @@
     "@deepseek-ai/cordis": "workspace:~"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.2.0",
     "@deepseek-ai/cordis": "workspace:~"
   }
 }

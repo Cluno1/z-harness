@@ -15,6 +15,12 @@ const run = promisify(execFile)
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 /** How long a launched command may take to record its process before its outcome counts as unknown. */
 const LAUNCH_GRACE_MS = 10_000
+/** A terminal that printed something counts as settled after this silence. */
+const QUIET_MS = 500
+/** One that printed nothing since it was started or typed into gets longer, as after a password. */
+const SILENT_MS = 2_000
+/** How often a wait checks for a command that vanished without a recorded end. */
+const VANISHED_CHECK_MS = 2_000
 
 /** What a caller asked to run. */
 export interface JobRequest {
@@ -264,6 +270,40 @@ export class JobStore {
     }
     const nextOffset = offset + bytes.length
     return { job, text: bytes.toString('utf8'), offset, nextOffset, complete: ended && nextOffset === size }
+  }
+
+  /**
+   * Wait until a command ended or, for one in a terminal, until its screen stopped changing.
+   * @param id - job id.
+   * @param limitMs - longest wait.
+   * @param before - output size when the caller acted, to tell whether the program has reacted yet.
+   * @returns false when the limit came first.
+   */
+  async settle(id: string, limitMs: number, before?: number): Promise<boolean> {
+    const dir = this.directory(id)
+    const { tty } = await this.view(id)
+    const deadline = Date.now() + limitMs
+    let checkAt = Date.now() + VANISHED_CHECK_MS
+    let quietSince = Date.now()
+    let size: number | undefined
+    for (;;) {
+      if (await stat(join(dir, 'exit.json')).catch(() => undefined) !== undefined) return true
+      const now = Date.now()
+      if (tty === true) {
+        const current = (await stat(join(dir, 'output.log')).catch(() => undefined))?.size ?? 0
+        if (current !== size) {
+          size = current
+          quietSince = now
+        }
+        if (now - quietSince >= (current === before ? SILENT_MS : QUIET_MS)) return true
+      }
+      if (now >= checkAt) {
+        if ((await this.view(id)).status === 'unknown') return true
+        checkAt = now + VANISHED_CHECK_MS
+      }
+      if (now >= deadline) return false
+      await delay(Math.min(50, deadline - now))
+    }
   }
 
   /**

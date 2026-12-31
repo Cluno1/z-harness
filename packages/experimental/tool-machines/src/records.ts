@@ -13,6 +13,8 @@ export interface WorkRecord {
   readonly command: string
   readonly workdir: string
   readonly description: string
+  /** The command runs in a terminal and takes input. */
+  readonly tty?: true
   /** The id the model knows; replaced each time the hub attaches again. */
   jobId: string
   /** The executor confirmed that it has the command. */

@@ -19,6 +19,12 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
   -d '{"tool":"bash","input":{"command":"make test","workdir":"/src/app","id":"build-42"}}'
 ```
 
+`GET /v1/tools` returns every tool with its JSON Schema and a `guide` that explains how they work together. AI software that supports MCP connects to `/mcp` (streamable HTTP) with the same token and gets the same tools and guide:
+
+```json
+{ "mcpServers": { "mac": { "type": "http", "url": "http://127.0.0.1:3920/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+```
+
 | Tool | Behavior |
 |---|---|
 | `read`, `glob`, `grep` | DSH tools with absolute paths; `read` also returns the file's `version` |
@@ -34,6 +40,8 @@ curl -H "Authorization: Bearer $(cat ~/.dsh/executor/token)" http://127.0.0.1:39
 ```json
 { "tool": "read_image", "input": { "file_path": "/src/shot.png", "crop": { "x": 0, "y": 0, "width": 800, "height": 600 }, "compress": { "max_side": 400 } } }
 ```
+
+`bash`, `job_input` and `job_output` take `wait_ms`: the reply then comes when the command ended or when a terminal stopped changing, and includes the output or the screen. When the limit comes first, the reply shows the current state (`complete: false`, or `settled: false` for a terminal) and the command goes on. Without `wait_ms` they answer at once. A client with its own time limit needs a shorter `wait_ms`.
 
 A program that asks questions needs `tty: true`. Its raw output contains the control codes it uses to redraw, so read `screen` for menus and progress bars. The terminal is 120 columns by 40 rows. Keys are `enter`, `tab`, `shift-tab`, `escape`, `space`, `backspace`, `delete`, the arrows `up`, `down`, `left` and `right`, `home`, `end`, `pageup`, `pagedown`, and `ctrl-a` to `ctrl-z`.
 
@@ -55,6 +63,8 @@ A refused call returns a 4xx status with `error.code`, such as `VERSION_CONFLICT
 
 `bash` launches a small detached runner through the DSH `bash` tool. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. For a job with a terminal, the runner also holds the terminal and listens on a loopback port with a random token kept in `process.json`; that is how a restarted executor can still type into it. The runner writes the last screen to `screen.json` when the command ends. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
 
+`/v1/call` and `/mcp` use one tool table. MCP requests carry no session, so clients keep working across an executor restart.
+
 A file version is the SHA-256 of its bytes. Changes to one file run one at a time.
 
 ## Model Experience
@@ -69,6 +79,7 @@ Nothing here enters a request prefix, so provider cache reuse is unaffected.
 
 - Commands can change files without a version check, and another program can change a file in the instant between the check and the write.
 - An image travels as base64 inside JSON, so an image of several hundred megabytes fails even with `max_bytes: 0`.
+- A terminal counts as settled after 0.5 seconds without output, or 2 seconds when it printed nothing at all since the last input. A program that pauses longer is reported too early; look again with `job_output`.
 - A terminal has a fixed size, and mouse input is not supported. macOS drops a typed line longer than 1024 bytes when the program reads whole lines.
 - `apply_patch` is not offered, because the version check covers one file per call.
 - Job records and output are kept until deleted by hand, and output size is not limited.

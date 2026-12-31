@@ -17,6 +17,7 @@ import { Machine, MachineRefusedError, MachineUnreachableError } from './client.
 import type { MachineEntry } from './client.ts'
 import { WorkRecords } from './records.ts'
 import { registerReadImage } from './read-image.ts'
+import { registerTerminalInput, showTerminal } from './terminal.ts'
 import { RemoteWork } from './work.ts'
 import type { Timing } from './work.ts'
 
@@ -38,6 +39,8 @@ export interface Config extends Timing {
   foregroundMs: number
   /** Limit for one file or search call. */
   callTimeoutMs: number
+  /** How long a call waits for the screen of a program to stop changing. */
+  terminalWaitMs: number
   /** Days the check history of finished work is kept. */
   keepDays: number
 }
@@ -47,6 +50,7 @@ export const Config: z<Config> = z.object({
   stateDir: z.string().required(),
   foregroundMs: z.natural().min(1).default(20_000),
   callTimeoutMs: z.natural().min(1).default(120_000),
+  terminalWaitMs: z.natural().min(1).default(10_000),
   keepDays: z.natural().min(1).default(30),
   runningIntervalMs: z.natural().min(1).default(30_000),
   offlineIntervalMs: z.natural().min(1).default(60_000),
@@ -154,6 +158,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       'Choose the machine yourself; the user does not think in machines. Do not ask which machine to use. Ask only when you cannot tell what the user means, such as two projects with the same name.',
       'A command for an offline machine is registered and starts once, by itself, when the machine is back. Never start it a second time.',
       'Prefer one script that does several steps over many small commands.',
+      'For a program that asks questions or shows a menu, call bash with tty: true and answer with machine_input. Use plain bash for everything else.',
+      'When such a program asks for a password, tell the user which program on which machine is waiting. They may give it to you to type, type it on that machine themselves, or prefer another way; you can go on with other work meanwhile. Type a password only into the prompt that asks for it. Never repeat it and never put it in a command or a file.',
     ].join('\n'),
     retirement: 'The machine tools are no longer available. Their guidance no longer applies.',
   })
@@ -282,12 +288,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       workdir: { type: 'string', required: true, description: 'Absolute directory on that machine to run in.' },
       description: { type: 'string', required: true, description: 'What the command does, in 5-10 words, shown to the user.' },
       run_in_background: { type: 'boolean', description: 'Return a job id at once, for servers and other commands that do not end.' },
+      tty: { type: 'boolean', description: 'Run a program that needs input. Returns its first screen and a job id for machine_input.' },
     },
     output: TEXT_OUTPUT,
     async execute(args, exec) {
       const agent = owner(exec)
-      const id = work.start(agent, { kind: 'command', machine: args.machine, command: args.command, workdir: args.workdir, description: args.description })
+      const id = work.start(agent, {
+        kind: 'command', machine: args.machine, command: args.command, workdir: args.workdir, description: args.description,
+        ...args.tty === true ? { tty: true as const } : {},
+      })
       if (args.run_in_background === true) return `Started as background job ${id} on ${args.machine}.`
+      if (args.tty === true) {
+        return showTerminal(ctx, work, { agent, id, startMs: config.foregroundMs, waitMs: config.terminalWaitMs }, exec.signal)
+      }
       let view
       try {
         view = await ctx.jobs.wait(id, config.foregroundMs, agent.id, exec.signal)
@@ -306,4 +319,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       return `${body}[${view.detail ?? view.status}]`
     },
   }))
+
+  registerTerminalInput(ctx, work, config.terminalWaitMs)
 }

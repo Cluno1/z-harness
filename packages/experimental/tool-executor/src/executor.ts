@@ -10,7 +10,7 @@ import type { ImageRequest } from './images.ts'
 import { JobStore } from './jobs.ts'
 import { KEYS } from './terminal.ts'
 import { callNative, custom, native, resultText, withReadVersion, withVersion } from './tools.ts'
-import type { CallResult, ExecutorTool, Input, ToolDescription } from './tools.ts'
+import type { CallResult, ExecutorTool, Field, Input, ToolDescription } from './tools.ts'
 
 /** DSH tools every executor needs; startup fails while one is missing. */
 export const REQUIRED_TOOLS = ['read', 'write', 'edit', 'glob', 'grep', 'bash'] as const
@@ -46,13 +46,24 @@ const image = custom<ImageRequest>({
   run: readImage,
 })
 
+/** Longest wait a caller can ask for. */
+const MAX_WAIT_MS = 600_000
+
+const waitField = (until: string): Field =>
+  ['integer', `Wait up to this many milliseconds until ${until}, then include the result; default 0, at most ${MAX_WAIT_MS}.`]
+
+function checkWait(waitMs: number): void {
+  if (waitMs > MAX_WAIT_MS) throw new ExecutorError('INVALID_INPUT', `wait_ms must be at most ${MAX_WAIT_MS}`)
+}
+
 /** `bash`: DSH starts the command, the job store keeps it across lost connections and restarts. */
-const bash = (jobs: JobStore): ExecutorTool => custom<{
+const bash = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
   command: string
   workdir: string
   id?: string
   description?: string
   tty?: boolean
+  wait_ms?: number
 }>({
   description: 'Start a bash command in the background and return its job id at once. Repeating a call with the same id returns the same job without running it again.',
   fields: {
@@ -61,14 +72,21 @@ const bash = (jobs: JobStore): ExecutorTool => custom<{
     id: ['string', 'Caller-chosen job id; choose one to make a retry safe.'],
     description: ['string', 'What the command does.'],
     tty: ['boolean', 'Run in a terminal so that job_input can type into it; default false.'],
+    wait_ms: waitField('the command ended, or the screen of a tty command stopped changing'),
   },
   required: ['command', 'workdir'],
-  async run({ id, command, workdir, description, tty }) {
+  async run({ id, command, workdir, description, tty, wait_ms: waitMs = 0 }) {
+    checkWait(waitMs)
     if (!isAbsolute(workdir)) throw new ExecutorError('INVALID_INPUT', 'workdir must be an absolute path')
-    return jobs.start(id, {
+    const started = await jobs.start(id, {
       command, workdir, description: description === undefined || description === '' ? 'Run a command' : description,
       ...tty === true ? { tty } : {},
     })
+    if (waitMs === 0) return started
+    const { started: isNew, job } = started
+    const done = await jobs.settle(job.id, waitMs, isNew ? 0 : undefined)
+    if (tty === true) return { started: isNew, ...await jobs.screen(job.id), settled: done }
+    return { started: isNew, ...await jobs.output(job.id, 0, maxOutputBytes) }
   },
 })
 
@@ -77,34 +95,50 @@ const jobOutput = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => cust
   offset?: number
   limit?: number
   screen?: boolean
+  wait_ms?: number
 }>({
   description: 'Read a job\'s state and its output from a byte offset. The same offset can be read again.',
   fields: {
     id: ['string', 'Job id.'], offset: ['integer', 'Byte offset; default 0.'], limit: ['integer', 'Maximum bytes.'],
     screen: ['boolean', 'Return what the terminal shows now instead of the raw output; only for a job started with tty.'],
+    wait_ms: waitField('the job ended, or its screen stopped changing'),
   },
   required: ['id'],
   // Four bytes hold any UTF-8 character, so every read of remaining output advances.
-  async run({ id, screen, offset, limit = maxOutputBytes }) {
+  async run({ id, screen, offset, limit = maxOutputBytes, wait_ms: waitMs = 0 }) {
+    checkWait(waitMs)
+    if (screen === true && offset !== undefined) throw new ExecutorError('INVALID_INPUT', 'offset cannot be combined with screen')
+    const done = waitMs === 0 || await jobs.settle(id, waitMs)
     if (screen !== true) return jobs.output(id, offset ?? 0, Math.max(4, Math.min(limit, maxOutputBytes)))
-    if (offset !== undefined) throw new ExecutorError('INVALID_INPUT', 'offset cannot be combined with screen')
-    return jobs.screen(id)
+    return { ...await jobs.screen(id), ...waitMs === 0 ? {} : { settled: done } }
   },
 })
 
-const jobInput = (jobs: JobStore): ExecutorTool => custom<{ id: string; input_id: string; text?: string; keys?: string[] }>({
+const jobInput = (jobs: JobStore): ExecutorTool => custom<{
+  id: string
+  input_id: string
+  text?: string
+  keys?: string[]
+  wait_ms?: number
+}>({
   description: 'Type into a running job started with tty: first text, then keys. Repeating a call with the same input_id does not type again.',
   fields: {
     id: ['string', 'Job id.'],
     input_id: ['string', 'Caller-chosen id of this input, unique within the job; choose a new one for every new input.'],
     text: ['string', 'Text to type exactly as given; it does not press Enter.'],
     keys: ['choices', 'Keys to press after the text, in order.', Object.keys(KEYS)],
+    wait_ms: waitField('the screen stopped changing'),
   },
   required: ['id', 'input_id'],
-  async run({ id, input_id: inputId, text = '', keys = [] }) {
+  async run({ id, input_id: inputId, text = '', keys = [], wait_ms: waitMs = 0 }) {
     if (!/^[\w.-]{1,128}$/.test(inputId)) throw new ExecutorError('INVALID_INPUT', 'input_id must be 1-128 letters, digits, "-", "_" or "."')
     if (text === '' && keys.length === 0) throw new ExecutorError('INVALID_INPUT', 'text or keys is required')
-    return jobs.input(id, { inputId, text, keys })
+    checkWait(waitMs)
+    const { outputBytes: before } = await jobs.view(id)
+    const typed = await jobs.input(id, { inputId, text, keys })
+    if (waitMs === 0) return typed
+    const done = await jobs.settle(id, waitMs, typed.repeated ? undefined : before)
+    return { repeated: typed.repeated, ...await jobs.screen(id), settled: done }
   },
 })
 
@@ -147,7 +181,7 @@ export class ToolExecutor {
       grep: native(ctx, 'grep', { absolute: 'path' }),
       write: withVersion(files, native(ctx, 'write')),
       edit: withVersion(files, native(ctx, 'edit')),
-      bash: bash(jobs),
+      bash: bash(jobs, limits.maxOutputBytes),
       job_output: jobOutput(jobs, limits.maxOutputBytes),
       job_input: jobInput(jobs),
       job_list: jobList(jobs),

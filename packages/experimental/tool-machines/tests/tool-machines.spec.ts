@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -123,10 +124,10 @@ async function closeHub(): Promise<void> {
 }
 
 let calls = 0
-async function call(name: string, args: object): Promise<{ isError: boolean; text: string; blocks: string[] }> {
+async function call(name: string, args: object, agent = hub!.agent): Promise<{ isError: boolean; text: string; blocks: string[] }> {
   const batch = await hub!.ctx.tools.execute({
     calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`c${calls += 1}`), name, arguments: JSON.stringify({ ...name === 'machine_list' ? {} : { machine: 'mac' }, ...args }) }],
-    agent: hub!.agent,
+    agent,
     signal: new AbortController().signal,
   })
   const { result } = batch.results[0]!
@@ -192,6 +193,89 @@ describe.skipIf(process.platform === 'win32')('tool machines', { timeout: 40_000
     hub!.model.seesImages = false
     await offline()
     expect((await look()).text).toContain('does not accept images')
+  })
+
+  it('runs a program that asks questions and finishes it without waking the Agent again', async () => {
+    await online()
+    await openHub()
+    const asked = await bash('read -p "Name: " n; read -s -p "Password: " p; echo; echo "$n ${#p}" > answer; echo saved; exit 5', { tty: true })
+    expect(asked.text).toMatch(/^Name:\n\[job machine-[0-9a-f]{16}: running, waiting, cursor at line 1, column 7\]$/)
+    const job_id = jobIn(asked.text)
+    const answer = (input: object): ReturnType<typeof call> => call('machine_input', { machine: undefined, job_id, ...input })
+    expect((await answer({ text: 'bob', keys: ['enter'] })).text).toMatch(/^Name: bob\nPassword:\n/)
+    expect((await answer({})).text).toMatch(/Password:\n/)
+    const other = await hub!.ctx.agents.create({ sessionId: brandString<SessionId>('s2'), agentOptions: { provider: 'mock', model: 'mock' } })
+    expect((await call('machine_input', { machine: undefined, job_id, text: 'x', keys: ['enter'] }, other.agent)).text).toContain('not a running job')
+    await other.dispose()
+    expect((await answer({ text: 's3cret', keys: ['enter'] })).text).toMatch(/saved\n\[job .* ended: exit code: 5\]$/)
+    expect(await file('answer')).toBe('bob 6\n')
+    expect(await unfinished()).toEqual([])
+    for (const name of await readdir(join(home, 'hub'))) expect(await readFile(join(home, 'hub', name), 'utf8')).not.toContain('s3cret')
+    expect(hub!.ctx.jobs.list(hub!.agent.id)).toEqual([])
+    expect(hub!.model.requests).toEqual([])
+    expect((await answer({ keys: ['enter'] })).isError).toBe(true)
+    const plain = jobIn((await bash('sleep 5', { run_in_background: true })).text)
+    expect((await call('machine_input', { machine: undefined, job_id: plain, text: 'x' })).text).toContain('tty: true')
+  })
+
+  it('types an input once when the reply to it is lost', async () => {
+    await online()
+    let dropped = 0
+    const relay = createHttpServer((incoming, outgoing) => {
+      const chunks: Buffer[] = []
+      incoming.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+      incoming.on('end', () => {
+        const body = Buffer.concat(chunks)
+        const forwarded = httpRequest({ port, host: '127.0.0.1', path: incoming.url, method: incoming.method, headers: incoming.headers }, (reply) => {
+          if (dropped === 0 && body.includes('job_input')) {
+            dropped += 1
+            reply.resume().on('end', () => { incoming.socket.destroy() })
+            return
+          }
+          outgoing.writeHead(reply.statusCode!, reply.headers)
+          reply.pipe(outgoing)
+        })
+        forwarded.end(body)
+      })
+    })
+    await new Promise<void>((resolve) => { relay.listen(0, '127.0.0.1', resolve) })
+    try {
+      await writeFile(join(home, 'machines.json'), JSON.stringify({
+        machines: [{ name: 'mac', url: `http://127.0.0.1:${(relay.address() as AddressInfo).port}`, tokenFile: join(home, 'token') }],
+      }))
+      await openHub()
+      const job_id = jobIn((await bash('while read -p "> " x; do echo "$x" >> typed; done', { tty: true })).text)
+      expect((await call('machine_input', { machine: undefined, job_id, text: 'yes', keys: ['enter'] })).text).toMatch(/^> yes\n>\n/)
+      expect(dropped).toBe(1)
+      expect(await file('typed')).toBe('yes\n')
+      hub!.ctx.jobs.kill(brandString<JobId>(job_id), hub!.agent.id)
+      await eventually(async () => { expect(await unfinished()).toEqual([]) })
+    } finally {
+      relay.closeAllConnections()
+      await new Promise((resolve) => { relay.close(resolve) })
+    }
+  })
+
+  it('keeps a program usable while its machine is away and after the hub restarts', async () => {
+    await online()
+    await offline()
+    await openHub({ foregroundMs: 300 })
+    const waiting = await bash('read -p "Name: " n; echo "$n" > answer', { tty: true })
+    expect(waiting.text).toContain('waiting for mac')
+    const early = await call('machine_input', { machine: undefined, job_id: jobIn(waiting.text), text: 'x' })
+    expect(early).toMatchObject({ isError: true })
+    expect(early.text).toContain('Nothing was typed')
+    await online()
+    await eventually(async () => { expect((await call('machine_input', { machine: undefined, job_id: jobIn(waiting.text) })).text).toMatch(/^Name:/) })
+    await closeHub()
+    await openHub()
+    const [resumed] = hub!.ctx.jobs.list(hub!.agent.id)
+    await offline()
+    const lost = await call('machine_input', { machine: undefined, job_id: resumed!.id, text: 'x' })
+    expect(lost.text).toContain('Nothing was typed')
+    await online()
+    expect((await call('machine_input', { machine: undefined, job_id: resumed!.id, text: 'eve', keys: ['enter'] })).text).toContain('exit code: 0')
+    expect(await file('answer')).toBe('eve\n')
   })
 
   it('never overwrites content the Agent has not seen', async () => {

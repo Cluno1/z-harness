@@ -7,6 +7,8 @@ import { createServer as createHttps } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { arch, homedir, hostname } from 'node:os'
 import { ExecutorError } from './errors.ts'
+import { guide } from './guide.ts'
+import { mcpHandler } from './mcp.ts'
 import type { ToolExecutor } from './executor.ts'
 
 /** Listener settings after validation. */
@@ -54,7 +56,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 /**
- * Listen for `GET /v1/info`, `GET /v1/tools` and `POST /v1/call`.
+ * Listen for `GET /v1/info`, `GET /v1/tools`, `POST /v1/call` and MCP clients on `/mcp`.
  * @param executor - handles accepted calls.
  * @param options - listener settings.
  * @param report - receives unexpected failures.
@@ -64,14 +66,19 @@ export async function listen(
   executor: ToolExecutor, options: ServerOptions, report: (error: unknown) => void,
 ): Promise<{ server: Server; port: number }> {
   const expected = digest(options.token)
+  const mcp = mcpHandler(executor, options.maxRequestBytes, report)
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const presented = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1]
     if (presented === undefined || !timingSafeEqual(digest(presented), expected)) {
       send(response, 401, { error: { code: 'UNAUTHORIZED', message: 'a valid bearer token is required' } })
       return
     }
+    if (request.url === '/mcp') {
+      await mcp(request, response)
+      return
+    }
     if (request.method === 'GET' && request.url === '/v1/tools') {
-      send(response, 200, { tools: executor.list() })
+      send(response, 200, { guide: guide(), tools: executor.list() })
       return
     }
     if (request.method === 'GET' && request.url === '/v1/info') {
@@ -79,7 +86,7 @@ export async function listen(
       return
     }
     if (request.method !== 'POST' || request.url !== '/v1/call') {
-      send(response, 404, { error: { code: 'NOT_FOUND', message: 'use GET /v1/info, GET /v1/tools or POST /v1/call' } })
+      send(response, 404, { error: { code: 'NOT_FOUND', message: 'use GET /v1/info, GET /v1/tools, POST /v1/call or /mcp' } })
       return
     }
     const body = await readBody(request, options.maxRequestBytes)
