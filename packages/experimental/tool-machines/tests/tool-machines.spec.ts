@@ -61,6 +61,11 @@ let port: number
 let executor: Context | undefined
 let hub: { ctx: Context; agent: Agent; model: QuietModel; closeSession: () => Promise<void> } | undefined
 
+/** Sessions the hub opened by itself. */
+let opened: string[] = []
+/** A hub that may have no open Session. */
+let unopened: Context | undefined
+
 async function freePort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
@@ -90,8 +95,10 @@ async function offline(): Promise<void> {
   executor = undefined
 }
 
-async function openHub(overrides: Partial<ToolMachines.Config> = {}): Promise<void> {
+/** @param previousRun - how the last hub ended; given, the hub starts without an open Session, as a real one does. */
+async function openHub(overrides: Partial<ToolMachines.Config> = {}, previousRun?: 'settled' | 'unsettled'): Promise<void> {
   const ctx = new Context()
+  const model = new QuietModel()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
   await ctx.plugin(PersistedSessionData)
@@ -108,9 +115,22 @@ async function openHub(overrides: Partial<ToolMachines.Config> = {}): Promise<vo
     machinesFile: join(home, 'machines.json'), stateDir: join(home, 'hub'),
     foregroundMs: 3_000, runningIntervalMs: 200, offlineIntervalMs: 200, offlineAfterMisses: 2, ...overrides,
   } as ToolMachines.Config)
-  const model = new QuietModel()
   ctx.llm.registerAdapter(['mock'], model)
-  await openSession(ctx, model)
+  if (previousRun === undefined) {
+    await openSession(ctx, model)
+    return
+  }
+  opened = []
+  ctx.provide('sessionAutoResume', { watch: async function* () { yield await Promise.resolve({ previousRun }) } } as never)
+  ctx.provide('sessionController', {
+    resolveAgent: async (id: string) => {
+      opened.push(id)
+      if (id !== 's1') return { error: new Error('no such Session') }
+      await openSession(ctx, model)
+      return { agent: hub!.agent }
+    },
+  } as never)
+  unopened = ctx
 }
 
 async function openSession(ctx: Context, model: QuietModel): Promise<void> {
@@ -120,15 +140,19 @@ async function openSession(ctx: Context, model: QuietModel): Promise<void> {
 
 async function closeHub(): Promise<void> {
   await hub?.ctx.fiber.dispose()
+  await unopened?.fiber.dispose()
   hub = undefined
+  unopened = undefined
 }
 
 let calls = 0
-async function call(name: string, args: object, agent = hub!.agent): Promise<{ isError: boolean; text: string; blocks: string[] }> {
+async function call(
+  name: string, args: object, agent = hub!.agent, signal = new AbortController().signal,
+): Promise<{ isError: boolean; text: string; blocks: string[] }> {
   const batch = await hub!.ctx.tools.execute({
     calls: [{ type: 'tool-call', id: brandString<ToolCallId>(`c${calls += 1}`), name, arguments: JSON.stringify({ ...name === 'machine_list' ? {} : { machine: 'mac' }, ...args }) }],
     agent,
-    signal: new AbortController().signal,
+    signal,
   })
   const { result } = batch.results[0]!
   return { isError: result.isError, blocks: result.content.map(block => block.type), text: result.content.map(block => block.type === 'text' ? block.text : '').join('') }
@@ -359,6 +383,35 @@ describe.skipIf(process.platform === 'win32')('tool machines', { timeout: 40_000
     expect(await unfinished()).toEqual([])
   })
 
+  it('opens Sessions with unfinished commands by itself when the hub starts', async () => {
+    await online()
+    await openHub({ foregroundMs: 300 })
+    await bash('echo first; sleep 2; echo last; echo ran >> runs')
+    const [name] = await unfinished()
+    await closeHub()
+    const record = JSON.parse(await readFile(join(home, 'hub', name!), 'utf8')) as object
+    await writeFile(join(home, 'hub', 'lost.json'), JSON.stringify({ ...record, id: 'lost', session: 'deleted' }))
+    await writeFile(join(home, 'hub', 'stopped.json'), JSON.stringify({ ...record, id: 'stopped', session: 's2', stopping: true }))
+    await openHub({}, 'settled')
+    await eventually(() => { expect(hub).toBeDefined() })
+    await eventually(() => { expect(told()).toContain('first\\nlast') })
+    expect(opened.toSorted()).toEqual(['deleted', 's1'])
+    expect(hub!.model.requests).toHaveLength(1)
+    expect(await file('runs')).toBe('ran\n')
+    await eventually(async () => { expect(await unfinished()).toEqual(['lost.json']) })
+  })
+
+  it('opens nothing by itself after a hub that stopped soon after its start', async () => {
+    await online()
+    await openHub({ foregroundMs: 300 })
+    await bash('sleep 1; echo ran >> runs')
+    await closeHub()
+    await openHub({}, 'unsettled')
+    await eventually(async () => { expect(await file('runs')).toBe('ran\n') })
+    expect(opened).toEqual([])
+    expect(await unfinished()).toHaveLength(1)
+  })
+
   it('leaves commands running when only the Session closes', async () => {
     await online()
     await openHub({ foregroundMs: 300 })
@@ -385,6 +438,24 @@ describe.skipIf(process.platform === 'win32')('tool machines', { timeout: 40_000
     await eventually(async () => { expect(await unfinished()).toEqual([]) })
     await new Promise(resolve => setTimeout(resolve, 3_000))
     await expect(file('runs')).rejects.toThrow('ENOENT')
+  })
+
+  it('stops a command when its call is cancelled, but not when the hub closes', async () => {
+    await online()
+    await openHub({ foregroundMs: 20_000 })
+    for (const [reason, survives] of [['user', false], ['disposed', true]] as const) {
+      for (const tty of [false, true]) {
+        const marker = `${reason}-${tty}`
+        const cancel = new AbortController()
+        const command = `touch ${marker}-started; for i in $(seq 20); do echo $i; sleep 0.1; done; touch ${marker}-ended`
+        const running = call('bash', { command, workdir: work, description: marker, tty }, hub!.agent, cancel.signal)
+        await eventually(async () => { expect(await readdir(work)).toContain(`${marker}-started`) })
+        cancel.abort({ kind: reason })
+        await running
+        await eventually(async () => { expect(await unfinished()).toEqual([]) })
+        expect((await readdir(work)).includes(`${marker}-ended`)).toBe(survives)
+      }
+    }
   })
 
   it('tells the user about a silent command and about a rejected token', async () => {

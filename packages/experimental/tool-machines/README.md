@@ -47,7 +47,9 @@ The hub asks a machine about each running command, first every second and then u
 
 ## Understand the implementation
 
-A command is written to `$DSH_HOME/machines/<id>.json` before it is sent. The same id is the executor's job id, so sending it again cannot run it twice. The record is removed when the command ends. When a Session opens, its remaining records become background jobs again under new ids, and the Agent receives the mapping.
+A command is written to `$DSH_HOME/machines/<id>.json` before it is sent. The same id is the executor's job id, so sending it again cannot run it twice. The record is removed when the command ends. When a Session opens, its remaining records become background jobs again under new ids, and the Agent receives the mapping. At its start the hub opens every Session that has such records, so the work continues without a browser.
+
+[Session auto-resume](../session-auto-resume/README.md), which this bundle switches on, continues Turns that the restart interrupted.
 
 Closing a Session or the hub cancels its background jobs. That is not a request to stop the command, so only a settlement caused by a kill is sent to the machine, and it is retried until the machine confirms it.
 
@@ -85,7 +87,8 @@ Append-only.
 
 - The web interface cannot type into a program directly, so a password given in the conversation is part of it.
 - The hub's attachment store shrinks images above about 4 million pixels or 4 MB and refuses files above 50 MB. The model is told when it sees a smaller version and can crop the original.
-- A running command is followed again when its Session opens. Until then the hub does not ask about it, and the machine keeps the result.
+- When the hub stopped within a minute of its start, the next start does not open Sessions by itself, so that a hub that keeps crashing does not keep calling the model. Interrupted Turns then wait in the recovery card, and unfinished commands wait until their Session is opened; the machines keep the results.
+- Commands a subagent started are picked up only when that subagent runs again.
 - The file versions an Agent has seen are forgotten when its Session closes; it has to read a file again before changing it.
 - A result that arrived immediately before a hub crash may be missing from the Session; the machine still has it.
 - Changes to the machine list need a hub restart.

@@ -17,8 +17,9 @@ import { Machine, MachineRefusedError, MachineUnreachableError } from './client.
 import type { MachineEntry } from './client.ts'
 import { WorkRecords } from './records.ts'
 import { registerReadImage } from './read-image.ts'
+import { reopenSessions } from './reopen.ts'
 import { registerTerminalInput, showTerminal } from './terminal.ts'
-import { RemoteWork } from './work.ts'
+import { isStopRequested, RemoteWork } from './work.ts'
 import type { Timing } from './work.ts'
 
 export type { MachineEntry } from './client.ts'
@@ -89,7 +90,7 @@ function owner(exec: ToolExecution): Agent {
 }
 
 /**
- * Register the machine tools and pick up unfinished work of reopened Sessions.
+ * Register the machine tools, reopen Sessions with unfinished work, and pick that work up.
  * @param ctx - plugin context, normally one Agent preset.
  * @param config - deployment settings.
  */
@@ -99,9 +100,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
   const machines = await loadMachines(config.machinesFile)
   const names = [...machines.keys()]
-  const work = new RemoteWork(ctx, machines, new WorkRecords(config.stateDir, config.keepDays), config)
+  const records = new WorkRecords(config.stateDir, config.keepDays)
+  const work = new RemoteWork(ctx, machines, records, config)
   for (const agent of ctx.agents.list()) work.resume(agent)
   ctx.on('agent/created', ({ agent }) => { work.resume(agent) })
+  // Not awaited: opening a Session waits for its preset, which this plugin is part of.
+  ctx.inject(['agents', 'sessionController', 'sessionAutoResume'], (host) => {
+    const closing = new AbortController()
+    host.effect(() => () => { closing.abort() }, 'tool-machines.reopen')
+    reopenSessions(host, records, closing.signal).catch((error: unknown) => {
+      host.logger.warn('tool-machines: Sessions with unfinished work were not opened', error)
+    })
+  })
 
   /** File versions each Agent has seen; an unseen or stale one cannot be overwritten. */
   const versions = new WeakMap<Agent, Map<string, string>>()
@@ -307,7 +317,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       try {
         view = await ctx.jobs.wait(id, config.foregroundMs, agent.id, exec.signal)
       } catch (error) {
-        ctx.jobs.kill(id, agent.id, 'tool call aborted')
+        if (isStopRequested(exec.signal)) ctx.jobs.kill(id, agent.id, 'tool call aborted')
         throw error
       }
       const { chunks, lossy } = ctx.jobs.read(id, agent.id)

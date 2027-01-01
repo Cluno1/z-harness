@@ -7,7 +7,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { JobId } from '@deepseek-ai/dsh-jobs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { isEnded } from './work.ts'
+import { isEnded, isStopRequested } from './work.ts'
 import type { RemoteWork, TerminalView } from './work.ts'
 
 /** How long the end of a program may take to reach the job after the screen reported it. */
@@ -87,7 +87,7 @@ export async function showTerminal(
       }
     })
   } catch (error) {
-    if (signal.aborted) ctx.jobs.kill(id, agent.id, 'tool call aborted')
+    if (isStopRequested(signal)) ctx.jobs.kill(id, agent.id, 'tool call aborted')
     throw error
   }
 }

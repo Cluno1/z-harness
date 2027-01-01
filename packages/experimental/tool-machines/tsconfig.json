@@ -18,6 +18,15 @@
       "path": "../../core/agent"
     },
     {
+      "path": "../../api/session-controller/tsconfig.host.json"
+    },
+    {
+      "path": "../../core/session"
+    },
+    {
+      "path": "../session-auto-resume/tsconfig.host.json"
+    },
+    {
       "path": "../../jobs/jobs"
     },
     {

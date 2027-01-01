@@ -70,6 +70,15 @@ export interface TerminalView {
  */
 export const isEnded = (report: Pick<TerminalView, 'job'>): boolean => report.job.status !== 'starting' && report.job.status !== 'running'
 
+/**
+ * Tell whether a tool call was cancelled by the user or the model. Closing the Session or the hub
+ * also aborts the call, and the command must survive that.
+ * @param signal - the tool call's signal.
+ * @returns whether the command should stop too.
+ */
+export const isStopRequested = (signal: AbortSignal): boolean =>
+  signal.aborted && (signal.reason as { kind?: unknown } | undefined)?.kind !== 'disposed'
+
 const clock = (at: number): string => new Date(at).toISOString()
 
 /** Whether waiting can help: the machine is silent, or its token has to be fixed. */
@@ -206,7 +215,7 @@ export class RemoteWork {
       lines.push(`${before} is now ${now} (${record.description} on ${record.machine}).`)
     }
     if (lines.length > 0) {
-      agent.inject(this.message(`The Session was reopened. Its unfinished background jobs kept running and have new ids; their output is read again from the start.\n${lines.join('\n')}`))
+      agent.inject(this.message(`The Session was reopened. Its unfinished background jobs kept running and have new ids; their output is read again from the start. Do not start these commands again.\n${lines.join('\n')}`))
     }
   }
 
