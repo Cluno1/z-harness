@@ -68,7 +68,7 @@ export interface TerminalView {
  * @param report - an executor reply about it.
  * @returns whether it neither runs nor starts.
  */
-export const isEnded = ({ job }: Pick<TerminalView, 'job'>): boolean => job.status !== 'starting' && job.status !== 'running'
+export const isEnded = (report: Pick<TerminalView, 'job'>): boolean => report.job.status !== 'starting' && report.job.status !== 'running'
 
 const clock = (at: number): string => new Date(at).toISOString()
 

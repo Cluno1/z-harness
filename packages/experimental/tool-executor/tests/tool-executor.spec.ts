@@ -7,14 +7,11 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import sharp from 'sharp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import * as ShellEnv from '@deepseek-ai/dsh-shell-env'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs'
 import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
@@ -62,10 +59,7 @@ async function boot(overrides: Partial<Executor.Config> = {}, tools = true, late
     await ctx.plugin(LocalFileSystem)
     await ctx.plugin(WorkingDirectory)
     await ctx.plugin(LocalSubprocessRuntime)
-    await ctx.plugin(ShellEnv)
-    if (process.platform !== 'win32') await ctx.plugin(LocalBashExecutor)
-    if (tools && process.platform !== 'win32') await ctx.plugin(ToolBash)
-    if (tools || process.platform !== 'win32') await ctx.plugin(ToolFs, { readImage: false, applyPatch: false })
+    if (tools) await ctx.plugin(ToolFs, { readImage: false, applyPatch: false })
     await ctx.plugin(ToolFsSearch, { sampleOverCapGlobResults: false })
     const config = { port: 0, stateDir: join(home, 'state'), tokenFile: join(home, 'token'), ...overrides } as Executor.Config
     const started = ctx.plugin(Executor, config)
@@ -296,6 +290,22 @@ describe('tool executor', { timeout: 30_000 }, () => {
     expect((await call('job_list', {})).body).toMatchObject({ total: 1, jobs: [{ id: 'long', status: 'exited', exitCode: 0 }] })
   })
 
+  it('keeps credentials of the executor out of commands', async () => {
+    vi.stubEnv('PROBE_TOKEN', 'secret')
+    vi.stubEnv('DSH_PROBE', 'internal')
+    vi.stubEnv('PROBE_PLAIN', 'plain')
+    try {
+      await boot()
+      const command = windows ? '"[$env:PROBE_TOKEN$env:DSH_PROBE$env:PROBE_PLAIN]"' : 'echo "[$PROBE_TOKEN$DSH_PROBE$PROBE_PLAIN]"'
+      for (const tty of [false, true]) {
+        const { body } = await call(SHELL, { command, workdir: work, tty, wait_ms: 20_000 })
+        expect(body.screen?.text ?? body.text.trim()).toBe('[plain]')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   posix('kills a command with its children', async () => {
     await boot({ killGraceMs: 300 })
     await bash('trap "" TERM; sleep 61.7 & echo ready; wait; sleep 61.7', 'stuck')
@@ -463,7 +473,7 @@ describe('tool executor', { timeout: 30_000 }, () => {
     await expect(boot({ host: '0.0.0.0' })).rejects.toThrow('needs TLS')
     expect(process.exitCode).toBe(1)
     await stop()
-    await expect(boot({ startupTimeoutMs: 100 }, false)).rejects.toThrow(windows ? 'tools did not load: read' : 'tools did not load: bash')
+    await expect(boot({ startupTimeoutMs: 100 }, false)).rejects.toThrow('tools did not load: read')
     await stop()
     // Windows files have no mode; the executor closes the file itself there.
     if (windows) return

@@ -30,7 +30,13 @@
       "path": "../../util/lazy-require"
     },
     {
+      "path": "../../shell/bash-local"
+    },
+    {
       "path": "../../shell/pwsh-local"
+    },
+    {
+      "path": "../../subprocess/subprocess"
     }
   ]
 }

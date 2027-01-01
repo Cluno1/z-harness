@@ -68,9 +68,11 @@ On Windows, commands run in PowerShell 7, or in Windows PowerShell 5.1 when 7 is
 
 ## Understand the implementation
 
-`bash` launches a small detached runner through the DSH `bash` tool. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. For a job with a terminal, the runner also holds the terminal and listens on a loopback port with a random token kept in `process.json`; that is how a restarted executor can still type into it. The runner writes the last screen to `screen.json` when the command ends. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
+`bash` starts a small runner in its own session. The runner starts the command in its own process group and writes `output.log`, `process.json` and `exit.json` under `$DSH_HOME/executor/jobs/<id>/`. The executor reads those files for every answer, so a restarted executor knows every job. For a job with a terminal, the runner also holds the terminal and listens on a loopback port with a random token kept in `process.json`; that is how a restarted executor can still type into it. The runner writes the last screen to `screen.json` when the command ends. A job whose processes are gone without an `exit.json`, such as after a reboot, is `unknown` and is never rerun automatically.
 
-On Windows the executor starts the runner itself, because DSH's command tool ends everything it started when the executor exits. The runner holds a named pipe, which shows that it is alive. The executor closes its state directory and token file to other users on every start.
+The executor starts the runner itself, because DSH's subprocess service ends everything it started when the executor stops; on Linux and Windows it also finds processes that detached themselves. Commands get the executor's environment without `DSH_*` and without names that contain `KEY`, `PASSWORD`, `SECRET` or `TOKEN`. When systemd runs the executor, its unit needs `KillMode=process`; otherwise systemd ends the commands on every stop.
+
+On Windows the runner holds a named pipe, which shows that it is alive. The executor closes its state directory and token file to other users on every start.
 
 `/v1/call` and `/mcp` use one tool table. MCP requests carry no session, so clients keep working across an executor restart.
 

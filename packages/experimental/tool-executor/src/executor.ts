@@ -1,19 +1,18 @@
 /** The table of tools callers can use, and the one way to call them. */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ExecutorError } from './errors.ts'
 import { VersionedFiles } from './files.ts'
 import { readImage } from './images.ts'
 import type { ImageRequest } from './images.ts'
 import { JobStore } from './jobs.ts'
-import { fullPath, launchDetached, SHELL, shellDescription, WINDOWS } from './platform.ts'
+import { fullPath, SHELL, shellDescription, WINDOWS } from './platform.ts'
 import { KEYS } from './terminal.ts'
-import { callNative, custom, native, resultText, withReadVersion, withVersion } from './tools.ts'
+import { custom, native, withReadVersion, withVersion } from './tools.ts'
 import type { CallResult, ExecutorTool, Field, Input, ToolDescription } from './tools.ts'
 
 /** DSH tools every executor needs; startup fails while one is missing. */
-export const REQUIRED_TOOLS: readonly string[] = ['read', 'write', 'edit', 'glob', 'grep', ...WINDOWS ? [] : ['bash']]
+export const REQUIRED_TOOLS: readonly string[] = ['read', 'write', 'edit', 'glob', 'grep']
 
 /** Limits the deployment chooses. */
 export interface ExecutorLimits {
@@ -55,8 +54,6 @@ const waitField = (until: string): Field =>
 function checkWait(waitMs: number): void {
   if (waitMs > MAX_WAIT_MS) throw new ExecutorError('INVALID_INPUT', `wait_ms must be at most ${MAX_WAIT_MS}`)
 }
-
-const quote = (value: string): string => `'${value.replaceAll("'", String.raw`'\''`)}'`
 
 /** `bash`, or `pwsh` on Windows: the job store keeps the command across lost connections and restarts. */
 const shell = (jobs: JobStore, maxOutputBytes: number): ExecutorTool => custom<{
@@ -171,16 +168,7 @@ export class ToolExecutor {
    * @returns the executor.
    */
   static async create(ctx: Context, limits: ExecutorLimits): Promise<ToolExecutor> {
-    const jobs = await JobStore.open(limits.stateDir, async (runner, dir, request) => {
-      if (WINDOWS) {
-        await launchDetached(runner, dir)
-        return
-      }
-      const command = [process.execPath, runner, dir].map(quote).join(' ')
-      const result = await callNative(ctx, 'bash', { command, description: request.description, workdir: request.workdir })
-      const exitCode = (result as { value?: { exitCode?: unknown } }).value?.exitCode
-      if (result.isError || exitCode !== 0) throw new HarnessError(resultText(result), 'EXECUTOR_LAUNCH_FAILED')
-    }, limits.killGraceMs)
+    const jobs = await JobStore.open(limits.stateDir, limits.killGraceMs)
     const files = new VersionedFiles()
     // Only tools listed here are offered; a DSH tool is added after checking that it works without a Session.
     return new ToolExecutor({

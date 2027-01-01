@@ -8,9 +8,7 @@ const { resolve } = createRequire(import.meta.url)
 
 /**
  * CommonJS source written beside the job records and run with plain Node.
- * `node runner.cjs <job directory>` detaches a copy of itself and returns once
- * that copy exists; the copy, started with `run`, runs the command and records its
- * outcome. On Windows the executor starts the copy directly. A command
+ * `node runner.cjs <job directory>` runs the command and records its outcome. A command
  * with a terminal also gets a loopback listener for input and screen reads.
  * @returns the source, naming the terminal modules by absolute path.
  */
@@ -24,7 +22,7 @@ const RUNNER_BODY = String.raw`
 const { spawn, execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
-const [dir, mode] = process.argv.slice(2)
+const dir = process.argv[2]
 const WINDOWS = process.platform === 'win32'
 const save = (name, value) => {
   const temporary = path.join(dir, name + '.' + process.pid + '.tmp')
@@ -116,7 +114,7 @@ const runTerminal = (request, output, identity) => {
     try {
       const pty = require(MODULES.pty)
       child = pty.spawn(SHELL.file, [...SHELL.ttyArgs, SHELL.prefix + request.command], {
-        name: 'xterm-256color', cols: COLUMNS, rows: ROWS, cwd: request.workdir, ...WINDOWS ? { useConptyDll: true } : { encoding: null },
+        name: 'xterm-256color', cols: COLUMNS, rows: ROWS, cwd: request.workdir, ...WINDOWS ? { useConptyDll: true } : { encoding: null, env: { ...process.env, ...SHELL.env } },
       })
     } catch (error) {
       end({ exitCode: null, signal: null, error: error.message })
@@ -156,34 +154,28 @@ const identify = async () => {
   return name
 }
 const main = async () => {
-  if (mode !== 'run') {
-    const copy = spawn(process.execPath, [__filename, dir, 'run'], { detached: true, stdio: 'ignore' })
-    copy.on('error', (error) => { console.error(error.message); process.exit(1) })
-    copy.on('spawn', () => { copy.unref() })
-  } else {
-    const request = JSON.parse(fs.readFileSync(path.join(dir, 'request.json'), 'utf8'))
-    const output = fs.openSync(path.join(dir, 'output.log'), 'a', 0o600)
-    // PowerShell 7 leaves its module path to what it starts, and version 5.1 cannot load its own modules from there. Without it, 5.1 uses its default.
-    if (/\\powershell\.exe$/i.test(SHELL.file)) delete process.env.PSModulePath
-    const identity = await identify()
-    if (request.tty === true) {
-      runTerminal(request, output, identity)
-      return
-    }
-    const child = spawn(SHELL.file, [...SHELL.args, SHELL.prefix + request.command], {
-      cwd: request.workdir, env: { ...process.env, ...SHELL.env }, detached: !WINDOWS, windowsHide: true, stdio: ['ignore', output, output],
-    })
-    let ended = false
-    const end = (outcome) => {
-      if (ended) return
-      ended = true
-      fs.fsyncSync(output)
-      save('exit.json', { ...outcome, endedAt: new Date().toISOString() })
-    }
-    child.on('error', (error) => { end({ exitCode: null, signal: null, error: error.message }) })
-    child.on('exit', (exitCode, signal) => { end({ exitCode, signal }) })
-    if (child.pid !== undefined) save('process.json', { runnerPid: process.pid, commandPid: child.pid, identity })
+  const request = JSON.parse(fs.readFileSync(path.join(dir, 'request.json'), 'utf8'))
+  const output = fs.openSync(path.join(dir, 'output.log'), 'a', 0o600)
+  // PowerShell 7 leaves its module path to what it starts, and version 5.1 cannot load its own modules from there. Without it, 5.1 uses its default.
+  if (/\\powershell\.exe$/i.test(SHELL.file)) delete process.env.PSModulePath
+  const identity = await identify()
+  if (request.tty === true) {
+    runTerminal(request, output, identity)
+    return
   }
+  const child = spawn(SHELL.file, [...SHELL.args, SHELL.prefix + request.command], {
+    cwd: request.workdir, env: { ...process.env, ...SHELL.env }, detached: !WINDOWS, windowsHide: true, stdio: ['ignore', output, output],
+  })
+  let ended = false
+  const end = (outcome) => {
+    if (ended) return
+    ended = true
+    fs.fsyncSync(output)
+    save('exit.json', { ...outcome, endedAt: new Date().toISOString() })
+  }
+  child.on('error', (error) => { end({ exitCode: null, signal: null, error: error.message }) })
+  child.on('exit', (exitCode, signal) => { end({ exitCode, signal }) })
+  if (child.pid !== undefined) save('process.json', { runnerPid: process.pid, commandPid: child.pid, identity })
 }
 main()
 `

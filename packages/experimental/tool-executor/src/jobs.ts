@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { ExecutorError } from './errors.ts'
-import { killTree, pipeExists, replaceFile, restrict, WINDOWS } from './platform.ts'
+import { killTree, launchDetached, pipeExists, replaceFile, restrict, WINDOWS } from './platform.ts'
 import { runnerSource } from './runner.ts'
 import { askTerminal } from './terminal.ts'
 import type { TerminalAddress, TerminalInput, TerminalReply, TerminalScreen } from './terminal.ts'
@@ -71,9 +71,6 @@ interface StoredProcess {
 }
 interface StoredExit { readonly exitCode: number | null; readonly signal: string | null; readonly error?: string; readonly endedAt: string }
 
-/** Start `node <runner> <dir>` for a request; resolves once the runner process exists. */
-export type Launch = (runner: string, dir: string, request: JobRequest) => Promise<void>
-
 async function readJson<T>(path: string): Promise<T | undefined> {
   try {
     return JSON.parse(await readFile(path, 'utf8')) as T
@@ -127,18 +124,16 @@ export class JobStore {
   private constructor(
     private readonly root: string,
     private readonly runner: string,
-    private readonly launch: Launch,
     private readonly killGraceMs: number,
   ) {}
 
   /**
    * Open the store and install its runner.
    * @param root - directory owned by this executor.
-   * @param launch - starts the runner command.
    * @param killGraceMs - time between SIGTERM and SIGKILL.
    * @returns the ready store.
    */
-  static async open(root: string, launch: Launch, killGraceMs: number): Promise<JobStore> {
+  static async open(root: string, killGraceMs: number): Promise<JobStore> {
     await mkdir(join(root, 'jobs'), { recursive: true, mode: 0o700 })
     // Job records hold output and the keys to running terminals.
     if (WINDOWS) await restrict(root)
@@ -146,7 +141,7 @@ export class JobStore {
     const temporary = `${runner}.${randomUUID()}.tmp`
     await writeFile(temporary, runnerSource(), { mode: 0o600 })
     await replaceFile(temporary, runner)
-    return new JobStore(join(root, 'jobs'), runner, launch, killGraceMs)
+    return new JobStore(join(root, 'jobs'), runner, killGraceMs)
   }
 
   /**
@@ -177,7 +172,7 @@ export class JobStore {
       const stored: StoredRequest = { ...request, startedAt: new Date().toISOString() }
       await saveJson(join(dir, 'request.json'), stored)
       try {
-        await this.launch(this.runner, dir, request)
+        await launchDetached(this.runner, dir)
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         throw new ExecutorError('LAUNCH_FAILED', `the command may not have started; check job ${jobId}: ${reason}`)

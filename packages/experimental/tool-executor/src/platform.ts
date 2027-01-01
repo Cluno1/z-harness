@@ -6,7 +6,9 @@ import { createConnection } from 'node:net'
 import { basename, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { ENV_OVERRIDES } from '@deepseek-ai/dsh-bash-local'
 import { ENCODING_PREAMBLE, resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local'
+import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { ExecutorError } from './errors.ts'
 
 const run = promisify(execFile)
@@ -31,7 +33,7 @@ export interface ShellProgram {
  * @returns the program and its arguments.
  */
 export function shellProgram(): ShellProgram {
-  if (!WINDOWS) return { file: 'bash', args: ['-c'], ttyArgs: ['-c'], prefix: '', env: {} }
+  if (!WINDOWS) return { file: 'bash', args: ['-c'], ttyArgs: ['-c'], prefix: '', env: ENV_OVERRIDES }
   const common = ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass']
   return {
     file: resolvePwshPath(),
@@ -114,13 +116,16 @@ export async function replaceFile(from: string, to: string): Promise<void> {
 }
 
 /**
- * Start the runner on Windows. DSH's command tool ties everything it starts to the
- * executor's life there, so the runner has to be started without it.
+ * Start the runner in its own session. DSH's subprocess service ends everything it started when the
+ * executor stops, even detached processes where systemd or a Windows job tracks them, so the runner
+ * is started without it. Like DSH's commands, it does not get credentials from the executor's environment.
  * @param runner - runner script.
  * @param dir - job directory.
  */
 export async function launchDetached(runner: string, dir: string): Promise<void> {
-  const child = spawn(process.execPath, [runner, dir, 'run'], { detached: true, stdio: 'ignore', windowsHide: true })
+  const child = spawn(process.execPath, [runner, dir], {
+    detached: true, stdio: 'ignore', windowsHide: true, env: scrubbedParentEnv(),
+  })
   await new Promise<void>((resolve, reject) => {
     child.once('error', reject)
     child.once('spawn', resolve)
